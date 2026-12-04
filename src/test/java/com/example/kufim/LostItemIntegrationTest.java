@@ -5,6 +5,8 @@ import com.example.kufim.admin.entity.AdminRole;
 import com.example.kufim.admin.repository.AdminAccountRepository;
 import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
@@ -43,6 +45,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class LostItemIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired AdminAccountRepository accounts;
     @Autowired PasswordEncoder encoder;
     @Autowired ObjectMapper json;
@@ -50,6 +53,8 @@ class LostItemIntegrationTest {
     private final HttpClient client = HttpClient.newHttpClient();
 
     record Session(List<String> cookies, String csrf) {}
+
+    private long festivalId;
 
     @BeforeAll
     void fixture() {
@@ -59,9 +64,11 @@ class LostItemIntegrationTest {
         accounts.saveAndFlush(AdminAccount.builder().loginId("lost-booth")
                 .passwordHash(encoder.encode("booth-password-1"))
                 .name("부스 운영자").role(AdminRole.BOOTH_ADMIN).build());
-        festivals.saveAndFlush(Festival.builder().name("분실물 테스트 축제")
+        var school = schools.saveAndFlush(School.builder().slug("lost-univ").name("분실물 테스트 대학교").build());
+        festivalId = festivals.saveAndFlush(Festival.builder().school(school).slug("f-lost")
+                .name("분실물 테스트 축제").isPublic(true)
                 .startAt(LocalDateTime.of(2026, 10, 28, 9, 0))
-                .endAt(LocalDateTime.of(2026, 10, 30, 23, 59)).build());
+                .endAt(LocalDateTime.of(2027, 10, 30, 23, 59)).build()).getId();
     }
 
     @Test
@@ -71,7 +78,7 @@ class LostItemIntegrationTest {
         long id = create(admin, "ELECTRONICS", "검은색 에어팟 케이스", imageKey, true);
 
         // 방문자 목록·상세에서 보이고 사진도 열린다.
-        var listed = data(get("/api/v1/lost-items?q=에어팟"), 200);
+        var listed = data(get("/api/v1/festivals/" + festivalId + "/lost-items?q=에어팟"), 200);
         assertThat(listed.path("totalElements").asLong()).isGreaterThanOrEqualTo(1);
         var detail = data(get("/api/v1/lost-items/" + id), 200);
         assertThat(detail.path("name").asString()).isEqualTo("검은색 에어팟 케이스");
@@ -93,7 +100,7 @@ class LostItemIntegrationTest {
         assertThat(image("/api/v1/lost-items/" + id + "/image").statusCode()).isEqualTo(404);
 
         // 목록에는 남되 상세 내용은 비어 있다.
-        var closed = findInList("/api/v1/lost-items?status=ALL&size=50", id);
+        var closed = findInList("/api/v1/festivals/" + festivalId + "/lost-items?status=ALL&size=50", id);
         assertThat(closed.path("status").asString()).isEqualTo("RETURNED");
         assertThat(closed.path("foundPlace").isNull()).isTrue();
         assertThat(closed.path("imageUrl").isNull()).isTrue();
@@ -163,9 +170,9 @@ class LostItemIntegrationTest {
     @Test
     void uploadRejectsNonImageAndUnknownKeyIsRefused() throws Exception {
         var admin = login("lost-super", "super-password-1");
-        assertThat(errorOf(multipart("/api/v1/admin/lost-items/images",
+        assertThat(errorOf(multipart("/api/v1/admin/festivals/" + festivalId + "/lost-items/images",
                 "그냥 글자".getBytes(StandardCharsets.UTF_8), admin), 400)).isEqualTo("L003");
-        assertThat(error(send("POST", "/api/v1/admin/lost-items",
+        assertThat(error(send("POST", "/api/v1/admin/festivals/" + festivalId + "/lost-items",
                 """
                 {"category":"OTHER","name":"우산","foundPlace":"정문","foundAt":"2026-10-28T13:00:00+09:00",
                  "imageKey":"lost-items/2026/없는키.jpg"}""", admin), 400)).isEqualTo("L003");
@@ -174,13 +181,13 @@ class LostItemIntegrationTest {
     @Test
     void boothAdminCannotReachLostItems() throws Exception {
         var booth = login("lost-booth", "booth-password-1");
-        assertThat(error(send("GET", "/api/v1/admin/lost-items", null, booth), 403)).isEqualTo("A003");
+        assertThat(error(send("GET", "/api/v1/admin/festivals/" + festivalId + "/lost-items", null, booth), 403)).isEqualTo("A003");
     }
 
     @Test
     void foundAtInTheFutureIsRejected() throws Exception {
         var admin = login("lost-super", "super-password-1");
-        assertThat(error(send("POST", "/api/v1/admin/lost-items",
+        assertThat(error(send("POST", "/api/v1/admin/festivals/" + festivalId + "/lost-items",
                 """
                 {"category":"OTHER","name":"미래 물건","foundPlace":"정문","foundAt":"2030-01-01T10:00:00+09:00"}""",
                 admin), 400)).isEqualTo("C001");
@@ -195,11 +202,11 @@ class LostItemIntegrationTest {
                  "foundAt":"2026-10-28T17:20:00+09:00","description":"테스트 등록",
                  "imageKey":%s,"imagePublic":%s}"""
                 .formatted(category, name, imageKey == null ? "null" : "\"" + imageKey + "\"", imagePublic);
-        return data(send("POST", "/api/v1/admin/lost-items", body, admin), 201).path("lostItemId").asLong();
+        return data(send("POST", "/api/v1/admin/festivals/" + festivalId + "/lost-items", body, admin), 201).path("lostItemId").asLong();
     }
 
     private String upload(Session admin) throws Exception {
-        var res = multipart("/api/v1/admin/lost-items/images", samplePhoto(), admin);
+        var res = multipart("/api/v1/admin/festivals/" + festivalId + "/lost-items/images", samplePhoto(), admin);
         return data(res, 201).path("imageKey").asString();
     }
 

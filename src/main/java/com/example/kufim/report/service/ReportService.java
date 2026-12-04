@@ -8,7 +8,6 @@ import com.example.kufim.common.util.ApiClock;
 import com.example.kufim.waiting.service.ClientToken;
 import com.example.kufim.common.util.PersonalDataMasker;
 import com.example.kufim.festival.entity.Festival;
-import com.example.kufim.festival.repository.FestivalRepository;
 import com.example.kufim.notification.entity.Notification;
 import com.example.kufim.notification.entity.NotificationType;
 import com.example.kufim.notification.repository.NotificationRepository;
@@ -26,7 +25,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,7 +40,6 @@ public class ReportService {
     private static final String PURGED_NUMBER = "00000000000";
 
     private final ReportRepository reports;
-    private final FestivalRepository festivals;
     private final NotificationRepository notifications;
     private final AuditLogRepository auditLogs;
     private final ReportSmsSender sms;
@@ -50,12 +47,12 @@ public class ReportService {
     // ---------------------------------------------------------------- 방문자
 
     @Transactional
-    public Map<String, Object> register(String rawToken, ReportCreateRequest input) {
+    public Map<String, Object> register(Festival festival, String rawToken, ReportCreateRequest input) {
         String token = ClientToken.require(rawToken);
         if (!Boolean.TRUE.equals(input.privacyConsent()))
             throw new ContractException(HttpStatus.BAD_REQUEST, "C002", "개인정보 동의가 필요합니다.");
         Report report = reports.save(Report.builder()
-                .festival(activeFestival())
+                .festival(festival)
                 .clientToken(token)
                 .category(input.category())
                 .title(input.title().strip())
@@ -69,9 +66,10 @@ public class ReportService {
     }
 
     @Transactional(readOnly = true)
-    public List<Map<String, Object>> mine(String rawToken) {
+    public List<Map<String, Object>> mine(long festivalId, String rawToken) {
         String token = ClientToken.require(rawToken);
-        return reports.findByClientTokenOrderByCreatedAtDescIdDesc(token).stream().map(this::view).toList();
+        return reports.findByClientTokenOrderByCreatedAtDescIdDesc(token).stream()
+                .filter(r -> r.getFestival().getId().equals(festivalId)).map(this::view).toList();
     }
 
     @Transactional(readOnly = true)
@@ -99,9 +97,16 @@ public class ReportService {
 
     // ---------------------------------------------------------------- 관리자
 
+    /** 권한 검사에서 쓸 축제 번호. 신고가 없으면 404입니다. */
     @Transactional(readOnly = true)
-    public Map<String, Object> adminList(ReportStatus status, ReportCategory category, int page, int size) {
-        Festival festival = activeFestival();
+    public long festivalIdOf(long reportId) {
+        return reports.findById(reportId)
+                .orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND, "R001", "신고를 찾을 수 없습니다."))
+                .getFestival().getId();
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> adminList(Festival festival, ReportStatus status, ReportCategory category, int page, int size) {
         var pageable = PageRequest.of(Math.max(page, 0), size < 1 ? 20 : Math.min(size, 100));
         // status · category 는 각각 생략 가능하므로 네 조합을 그대로 나눕니다.
         var found = status == null
@@ -266,11 +271,6 @@ public class ReportService {
                 .detail(detail)
                 .occurredAt(ApiClock.now())
                 .build());
-    }
-
-    private Festival activeFestival() {
-        return festivals.findAll().stream().max(Comparator.comparingLong(Festival::getId))
-                .orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND, "C005", "진행 중인 축제가 없습니다."));
     }
 
     // ---------------------------------------------------------------- 응답

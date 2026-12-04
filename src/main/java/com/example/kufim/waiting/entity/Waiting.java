@@ -42,10 +42,11 @@ public class Waiting extends BaseEntity {
     @Size(max = 36)
     private String clientToken;
 
-    @Column(name = "student_number", nullable = false, length = 9)
-    @JdbcTypeCode(SqlTypes.CHAR)
-    @Size(max = 9)
-    @Pattern(regexp = "[0-9]{9}")
+    // 학교마다 자릿수가 달라 9자리 고정을 풀었습니다. CHAR였으면 짧은 학번 뒤에 공백이 붙습니다.
+    @Column(name = "student_number", nullable = false, length = 20)
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    @Size(max = 20)
+    @Pattern(regexp = "[0-9]{1,20}")
     private String studentNumber;
 
     @Column(name = "phone_number", nullable = false, length = 11)

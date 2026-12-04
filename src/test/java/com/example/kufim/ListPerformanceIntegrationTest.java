@@ -7,6 +7,8 @@ import com.example.kufim.booth.entity.Booth;
 import com.example.kufim.booth.repository.BoothRepository;
 import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -35,12 +37,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ListPerformanceIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired BoothRepository booths;
     @Autowired AdminAccountRepository accounts;
     @Autowired PasswordEncoder encoder;
     @Autowired ObjectMapper json;
 
     private final HttpClient client = HttpClient.newHttpClient();
+    private long festivalId;
     private long boothId;
     private long exportBoothId;
     private List<String> cookies;
@@ -50,8 +54,11 @@ class ListPerformanceIntegrationTest {
     void fixture() throws Exception {
         accounts.saveAndFlush(AdminAccount.builder().loginId("list-super").passwordHash(encoder.encode("pw-123456"))
                 .name("목록 관리자").role(AdminRole.SUPER_ADMIN).build());
-        var festival = festivals.saveAndFlush(Festival.builder().name("목록 축제")
-                .startAt(LocalDateTime.of(2026, 10, 1, 9, 0)).endAt(LocalDateTime.of(2026, 12, 31, 23, 0)).build());
+        var school = schools.saveAndFlush(School.builder().slug("list-univ").name("목록 대학교").build());
+        var festival = festivals.saveAndFlush(Festival.builder().school(school).slug("f-list")
+                .name("목록 축제").isPublic(true)
+                .startAt(LocalDateTime.of(2026, 10, 1, 9, 0)).endAt(LocalDateTime.of(2027, 12, 31, 23, 0)).build());
+        festivalId = festival.getId();
         boothId = booths.saveAndFlush(Booth.builder().festival(festival).name("목록 부스").place("청심대")
                 .waitingEnabled(true).build()).getId();
         exportBoothId = booths.saveAndFlush(Booth.builder().festival(festival).name("내보내기 부스").place("청심대")
@@ -99,7 +106,7 @@ class ListPerformanceIntegrationTest {
 
     @Test
     void noticeUnreadIsResolvedPerTokenAndCsrfFailuresHaveTheirOwnCode() throws Exception {
-        var created = send(admin("/api/v1/admin/notices").header("Content-Type", "application/json")
+        var created = send(admin("/api/v1/admin/festivals/" + festivalId + "/notices").header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString("{\"title\":\"읽음 확인 공지\",\"content\":\"내용\",\"category\":\"INFO\"}")));
         assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
         long noticeId = json.readTree(created.body()).path("data").path("noticeId").asLong();
@@ -107,7 +114,7 @@ class ListPerformanceIntegrationTest {
 
         assertThat(noticeUnread(token, noticeId)).isTrue();
         assertThat(noticeUnread(null, noticeId)).isNull();
-        var page = json.readTree(send(HttpRequest.newBuilder(URI.create(url("/api/v1/notifications"))).header("X-Client-Token", token).GET()).body());
+        var page = json.readTree(send(HttpRequest.newBuilder(URI.create(url("/api/v1/festivals/" + festivalId + "/notifications"))).header("X-Client-Token", token).GET()).body());
         long notificationId = -1;
         for (var n : page.path("data").path("content")) if (n.path("noticeId").asLong() == noticeId) notificationId = n.path("notificationId").asLong();
         var read = send(HttpRequest.newBuilder(URI.create(url("/api/v1/notifications/" + notificationId + "/read")))
@@ -117,7 +124,7 @@ class ListPerformanceIntegrationTest {
         assertThat(noticeUnread(UUID.randomUUID().toString(), noticeId)).isTrue();
 
         // 세션은 있지만 XSRF 헤더가 없으면 A005(다시 로그인), 권한 부족(A003)과 구분된다
-        var noCsrf = send(HttpRequest.newBuilder(URI.create(url("/api/v1/admin/notices")))
+        var noCsrf = send(HttpRequest.newBuilder(URI.create(url("/api/v1/admin/festivals/" + festivalId + "/notices")))
                 .header("Content-Type", "application/json").header("Cookie", String.join("; ", cookies))
                 .POST(HttpRequest.BodyPublishers.ofString("{\"title\":\"x\",\"content\":\"x\",\"category\":\"INFO\"}")));
         assertThat(noCsrf.statusCode()).isEqualTo(403);
@@ -133,7 +140,7 @@ class ListPerformanceIntegrationTest {
                         "{\"studentNumber\":\"202699999\",\"phoneNumber\":\"01099998888\",\"partySize\":5,\"privacyConsent\":true}")));
         assertThat(res.statusCode()).as(res.body()).isEqualTo(201);
 
-        var csv = client.send(admin("/api/v1/admin/analytics/waitings.csv").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        var csv = client.send(admin("/api/v1/admin/festivals/" + festivalId + "/analytics/waitings.csv").GET().build(), HttpResponse.BodyHandlers.ofByteArray());
         assertThat(csv.statusCode()).isEqualTo(200);
         var text = new String(csv.body(), java.nio.charset.StandardCharsets.UTF_8);
         assertThat(text).startsWith("﻿booth_id,booth_name,waiting_number,party_size,status,registered_at");
@@ -142,12 +149,12 @@ class ListPerformanceIntegrationTest {
     }
 
     private JsonNode boothRow() throws Exception {
-        for (var b : json.readTree(send(HttpRequest.newBuilder(URI.create(url("/api/v1/booths"))).GET()).body()).path("data"))
+        for (var b : json.readTree(send(HttpRequest.newBuilder(URI.create(url("/api/v1/festivals/" + festivalId + "/booths"))).GET()).body()).path("data"))
             if (b.path("boothId").asLong() == boothId) return b;
         throw new AssertionError("booth not listed");
     }
     private int myPosition(String token) throws Exception {
-        var res = send(HttpRequest.newBuilder(URI.create(url("/api/v1/waitings/me"))).header("X-Client-Token", token).GET());
+        var res = send(HttpRequest.newBuilder(URI.create(url("/api/v1/festivals/" + festivalId + "/waitings/me"))).header("X-Client-Token", token).GET());
         return json.readTree(res.body()).path("data").get(0).path("position").asInt();
     }
     private List<Integer> adminPositions() throws Exception {
@@ -160,7 +167,7 @@ class ListPerformanceIntegrationTest {
         return positions;
     }
     private Boolean noticeUnread(String token, long noticeId) throws Exception {
-        var b = HttpRequest.newBuilder(URI.create(url("/api/v1/notices"))).GET();
+        var b = HttpRequest.newBuilder(URI.create(url("/api/v1/festivals/" + festivalId + "/notices"))).GET();
         if (token != null) b.header("X-Client-Token", token);
         for (var n : json.readTree(send(b).body()).path("data"))
             if (n.path("noticeId").asLong() == noticeId) return n.path("unread").isNull() ? null : n.path("unread").asBoolean();

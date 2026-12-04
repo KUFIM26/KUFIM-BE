@@ -17,6 +17,17 @@ public interface BoothRepository extends JpaRepository<Booth, Long> {
     Optional<Booth> findByIdAndDeletedFalse(Long id);
     java.util.List<Booth> findAllByDeletedFalseOrderByIdAsc();
     Optional<Booth> findByBoothCodeAndDeletedFalse(String boothCode);
+    java.util.List<Booth> findAllByFestivalIdAndDeletedFalseOrderByIdAsc(Long festivalId);
+    boolean existsByFestivalIdAndDeletedFalse(Long festivalId);
+
+    /**
+     * 부스가 속한 축제의 ID만 읽습니다.
+     *
+     * <p>엔터티를 꺼내 {@code getFestival()}을 타면 트랜잭션 밖에서 지연 로딩이 터집니다.
+     * 축제 자체가 필요할 때는 이 ID로 축제를 따로 조회합니다.
+     */
+    @Query("select b.festival.id from Booth b where b.id = :id and b.deleted = false")
+    Optional<Long> findFestivalId(@Param("id") Long id);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select b from Booth b where b.id = :id and b.deleted = false")

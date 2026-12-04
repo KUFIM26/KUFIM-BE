@@ -7,6 +7,8 @@ import com.example.kufim.booth.entity.Booth;
 import com.example.kufim.booth.repository.BoothRepository;
 import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -33,6 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class AdminManagementIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired BoothRepository booths;
     @Autowired AdminAccountRepository accounts;
     @Autowired PasswordEncoder encoder;
@@ -50,7 +53,9 @@ class AdminManagementIntegrationTest {
                 .name("운영 총괄").role(AdminRole.SUPER_ADMIN).build());
         accounts.saveAndFlush(AdminAccount.builder().loginId("mgmt-self").passwordHash(encoder.encode("old-password-123"))
                 .name("비밀번호 변경자").role(AdminRole.SUPER_ADMIN).build());
-        var festival = festivals.saveAndFlush(Festival.builder().name("수정 전 축제")
+        var school = schools.saveAndFlush(School.builder().slug("mgmt-univ").name("운영 테스트 대학교").build());
+        var festival = festivals.saveAndFlush(Festival.builder().school(school).slug("f-mgmt")
+                .name("수정 전 축제").isPublic(true)
                 .startAt(LocalDateTime.of(2026, 10, 28, 9, 0)).endAt(LocalDateTime.of(2026, 10, 30, 23, 59)).build());
         festivalId = festival.getId();
         boothId = booths.saveAndFlush(Booth.builder().festival(festival).name("배정 부스").place("청심대").waitingEnabled(true).build()).getId();
@@ -67,16 +72,19 @@ class AdminManagementIntegrationTest {
         assertThat(error(send("PATCH", "/api/v1/admin/festivals/" + festivalId,
                 "{\"endAt\":\"2026-10-01T00:00:00+09:00\"}", admin), 400)).isEqualTo("C001");
 
-        long floorplanId = data(send("POST", "/api/v1/admin/map/floorplans",
-                "{\"festivalId\":" + festivalId + ",\"imageUrl\":\"/old.png\",\"width\":800,\"height\":800}", admin), 201)
+        // 도면은 축제당 하나입니다. 같은 경로에 PUT하면 없으면 만들고 있으면 바뀝니다.
+        String floorplanPath = "/api/v1/admin/festivals/" + festivalId + "/map/floorplan";
+        long floorplanId = data(send("PUT", floorplanPath,
+                "{\"imageUrl\":\"/old.png\",\"width\":800,\"height\":800}", admin), 200)
                 .path("floorplanId").asLong();
         data(send("PATCH", "/api/v1/admin/booths/" + boothId, "{\"pin\":{\"xPercent\":30,\"yPercent\":40}}", admin), 200);
-        var replaced = data(send("PATCH", "/api/v1/admin/map/floorplans/" + floorplanId,
+        var replaced = data(send("PUT", floorplanPath,
                 "{\"imageUrl\":\"/campus.png\",\"width\":1600,\"height\":1200}", admin), 200);
+        assertThat(replaced.path("floorplanId").asLong()).isEqualTo(floorplanId);
         assertThat(replaced.path("imageUrl").asString()).isEqualTo("/campus.png");
-        var map = data(send("GET", "/api/v1/map", null, null), 200).path("floorplan");
+        var map = data(send("GET", "/api/v1/festivals/" + festivalId + "/map", null, null), 200).path("floorplan");
         assertThat(map.path("width").asInt()).isEqualTo(1600);
-        var pins = data(send("GET", "/api/v1/map/pins", null, null), 200);
+        var pins = data(send("GET", "/api/v1/festivals/" + festivalId + "/map/pins", null, null), 200);
         assertThat(pins.toString()).contains("배정 부스", "30");
     }
 
@@ -99,20 +107,24 @@ class AdminManagementIntegrationTest {
     @Test
     void boothOperatorAccountIsIssuedAndSeesOnlyItsBooth() throws Exception {
         var admin = login("mgmt-super", "super-password-1");
+        // 비밀번호를 함께 받아 바로 쓸 수 있는 상태로 만들어진다. 12자 미만은 거절한다.
+        assertThat(error(send("POST", "/api/v1/admin/accounts",
+                "{\"loginId\":\"booth-op-short\",\"name\":\"짧은 비밀번호\",\"role\":\"BOOTH_ADMIN\","
+                + "\"password\":\"short\",\"managedBoothIds\":[" + boothId + "]}", admin), 400)).isEqualTo("C001");
         long id = data(send("POST", "/api/v1/admin/accounts",
-                "{\"loginId\":\"booth-op-1\",\"name\":\"컴공 운영자\",\"role\":\"BOOTH_ADMIN\",\"managedBoothIds\":[" + boothId + "]}", admin), 201)
+                "{\"loginId\":\"booth-op-1\",\"name\":\"컴공 운영자\",\"role\":\"BOOTH_ADMIN\","
+                + "\"password\":\"booth-op-password\",\"managedBoothIds\":[" + boothId + "]}", admin), 201)
                 .path("accountId").asLong();
-        // 새 계정은 비활성·무작위 비밀번호로 만들어지므로 비밀번호 설정과 활성화가 필요하다
-        assertThat(loginStatus("booth-op-1", "booth-op-password")).isEqualTo(401);
-        assertThat(send("POST", "/api/v1/admin/accounts/" + id + "/reset-password",
-                "{\"newPassword\":\"booth-op-password\"}", admin).statusCode()).isEqualTo(204);
-        data(send("PATCH", "/api/v1/admin/accounts/" + id, "{\"active\":true}", admin), 200);
+        assertThat(id).isPositive();
         var operator = login("booth-op-1", "booth-op-password");
         var me = data(send("GET", "/api/v1/admin/auth/me", null, operator), 200);
         assertThat(me.path("role").asString()).isEqualTo("BOOTH_ADMIN");
         assertThat(me.path("managedBoothIds").get(0).asLong()).isEqualTo(boothId);
         assertThat(send("GET", "/api/v1/admin/booths/" + boothId + "/waitings", null, operator).statusCode()).isEqualTo(200);
-        assertThat(send("GET", "/api/v1/admin/accounts", null, operator).statusCode()).isEqualTo(403);
+        assertThat(error(send("GET", "/api/v1/admin/accounts", null, operator), 403)).isEqualTo("A003");
+        // 자기 자신은 관리 범위 밖이라 총괄 관리자의 목록에도 자기 계정은 없다.
+        var listed = data(send("GET", "/api/v1/admin/accounts", null, admin), 200);
+        assertThat(listed.toString()).contains("booth-op-1").doesNotContain("mgmt-super");
     }
 
     private Session login(String loginId, String password) throws Exception {

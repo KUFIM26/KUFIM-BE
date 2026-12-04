@@ -25,7 +25,8 @@ public interface LostItemRepository extends JpaRepository<LostItem, Long>, JpaSp
     List<String> findUsedImageKeys();
 
     /** 개인정보 파기 대상: 인계가 끝나고 기준 시각보다 오래된 건. */
-    @Query("select l from LostItem l where l.status = com.example.kufim.lostitem.entity.LostItemStatus.RETURNED "
+    @Query("select l from LostItem l where l.festival.id = :festivalId "
+            + "and l.status = com.example.kufim.lostitem.entity.LostItemStatus.RETURNED "
             + "and l.returnedAt < :before and l.receiverPhone is not null")
-    List<LostItem> findPurgeTargets(java.time.LocalDateTime before);
+    List<LostItem> findPurgeTargets(long festivalId, java.time.LocalDateTime before);
 }

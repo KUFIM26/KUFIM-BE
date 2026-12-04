@@ -3,6 +3,7 @@ package com.example.kufim.translate.service;
 import com.example.kufim.booth.repository.BoothRepository;
 import com.example.kufim.facility.repository.FacilityRepository;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.repository.SchoolRepository;
 import com.example.kufim.map.repository.MapFloorplanRepository;
 import com.example.kufim.notice.repository.NoticeRepository;
 import com.example.kufim.performance.repository.PerformanceRepository;
@@ -31,6 +32,7 @@ public class EnglishBackfillService {
     private static final int BATCH = 20;
 
     private final Translator translator;
+    private final SchoolRepository schools;
     private final FestivalRepository festivals;
     private final StageRepository stages;
     private final PerformanceRepository performances;
@@ -47,8 +49,12 @@ public class EnglishBackfillService {
         if (!translator.configured()) throw new TranslationUnavailableException();
 
         List<Slot> slots = new ArrayList<>();
-        for (var f : festivals.findAll())
+        for (var s : schools.findAll())
+            add(slots, "school", s.getName(), s.getNameEn(), 100, s::applyNameEn);
+        for (var f : festivals.findAll()) {
             add(slots, "festival", f.getName(), f.getNameEn(), 40, f::applyNameEn);
+            add(slots, "festival", f.getSlogan(), f.getSloganEn(), 200, f::applySloganEn);
+        }
         for (var s : stages.findAll())
             add(slots, "stage", s.getName(), s.getNameEn(), 40, s::applyNameEn);
         for (var p : performances.findAllByDeletedFalseOrderByStartAtAsc()) {

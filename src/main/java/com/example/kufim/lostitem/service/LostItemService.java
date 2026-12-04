@@ -7,7 +7,6 @@ import com.example.kufim.common.exception.ContractException;
 import com.example.kufim.common.util.ApiClock;
 import com.example.kufim.common.util.PersonalDataMasker;
 import com.example.kufim.festival.entity.Festival;
-import com.example.kufim.festival.repository.FestivalRepository;
 import com.example.kufim.lostitem.dto.LostItemCreateRequest;
 import com.example.kufim.lostitem.dto.LostItemReturnRequest;
 import com.example.kufim.lostitem.dto.LostItemUpdateRequest;
@@ -20,7 +19,6 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -49,7 +47,6 @@ public class LostItemService {
     static final Duration ORPHAN_IMAGE_TTL = Duration.ofHours(24);
 
     private final LostItemRepository items;
-    private final FestivalRepository festivals;
     private final AuditLogRepository auditLogs;
     private final LostItemImageStore images;
 
@@ -57,9 +54,10 @@ public class LostItemService {
 
     /** status를 생략하면 보관 중만, ALL이면 전체를 돌려줍니다. */
     @Transactional(readOnly = true)
-    public Map<String, Object> publicList(LostItemCategory category, String status, String q, int page, int size) {
+    public Map<String, Object> publicList(long festivalId, LostItemCategory category, String status, String q,
+            int page, int size) {
         LostItemStatus parsed = parseVisitorStatus(status);
-        var found = items.findAll(filter(activeFestival().getId(), parsed, category, q), paging(page, size));
+        var found = items.findAll(filter(festivalId, parsed, category, q), paging(page, size));
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("content", found.getContent().stream().map(this::publicView).toList());
@@ -99,8 +97,8 @@ public class LostItemService {
     // ---------------------------------------------------------------- 관리자
 
     @Transactional(readOnly = true)
-    public Map<String, Object> adminList(LostItemCategory category, LostItemStatus status, String q, int page, int size) {
-        Festival festival = activeFestival();
+    public Map<String, Object> adminList(Festival festival, LostItemCategory category, LostItemStatus status,
+            String q, int page, int size) {
         var found = items.findAll(filter(festival.getId(), status, category, q), paging(page, size));
 
         Map<String, Object> summary = new LinkedHashMap<>();
@@ -144,7 +142,7 @@ public class LostItemService {
     }
 
     @Transactional
-    public Map<String, Object> register(LostItemCreateRequest input, AdminAccount actor) {
+    public Map<String, Object> register(Festival festival, LostItemCreateRequest input, AdminAccount actor) {
         LocalDateTime foundAt = toLocal(input.foundAt());
         if (foundAt.isAfter(ApiClock.now()))
             throw new ContractException(HttpStatus.BAD_REQUEST, "C001", "습득 일시는 현재 시각 이전이어야 합니다.");
@@ -153,7 +151,7 @@ public class LostItemService {
         boolean imagePublic = !input.category().sensitive() && !Boolean.FALSE.equals(input.imagePublic());
 
         LostItem item = items.save(LostItem.builder()
-                .festival(activeFestival())
+                .festival(festival)
                 .category(input.category())
                 .name(input.name().strip())
                 .foundPlace(input.foundPlace().strip())
@@ -246,8 +244,8 @@ public class LostItemService {
 
     /** 개인정보 파기. 수령인 이름은 마스킹하고 연락처와 사진은 지웁니다. */
     @Transactional
-    public int purgePersonalData(LocalDateTime before) {
-        List<LostItem> targets = items.findPurgeTargets(before);
+    public int purgePersonalData(long festivalId, LocalDateTime before) {
+        List<LostItem> targets = items.findPurgeTargets(festivalId, before);
         for (LostItem item : targets) {
             String imageKey = item.getImageKey();
             item.purgePersonalData();
@@ -326,9 +324,10 @@ public class LostItemService {
         return new ContractException(HttpStatus.NOT_FOUND, "L001", "습득물을 찾을 수 없습니다.");
     }
 
-    private Festival activeFestival() {
-        return festivals.findAll().stream().max(Comparator.comparingLong(Festival::getId))
-                .orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND, "C005", "진행 중인 축제가 없습니다."));
+    /** 권한 검사에서 쓸 축제 번호. */
+    @Transactional(readOnly = true)
+    public long festivalIdOf(long lostItemId) {
+        return items.findById(lostItemId).orElseThrow(this::notFound).getFestival().getId();
     }
 
     private void audit(AdminAccount actor, String action, LostItem item, String detail) {

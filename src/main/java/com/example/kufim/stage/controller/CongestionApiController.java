@@ -4,6 +4,8 @@ import com.example.kufim.common.dto.ApiResponse;
 import com.example.kufim.common.exception.ContractException;
 import com.example.kufim.common.util.ApiClock;
 import com.example.kufim.common.util.Csv;
+import com.example.kufim.festival.entity.Feature;
+import com.example.kufim.festival.service.FestivalAccess;
 import com.example.kufim.security.AdminAccess;
 import com.example.kufim.stage.entity.CongestionLevel;
 import com.example.kufim.stage.entity.CongestionLog;
@@ -34,6 +36,7 @@ public class CongestionApiController {
     static final int MAX_PEOPLE = 9999;
 
     private final AdminAccess access;
+    private final FestivalAccess festivalAccess;
     private final StageRepository stages;
     private final StageZoneRepository zones;
     private final CongestionLogRepository logs;
@@ -47,7 +50,8 @@ public class CongestionApiController {
     @Transactional(readOnly = true)
     public ApiResponse<Map<String, Object>> history(@PathVariable long stageId, @RequestParam(required = false) OffsetDateTime from,
             @RequestParam(required = false) OffsetDateTime to, @RequestParam(required = false) Long zoneId) {
-        stages.findById(stageId).orElseThrow(() -> missing("무대"));
+        var stage = stages.findById(stageId).orElseThrow(() -> missing("무대"));
+        festivalAccess.visitor(stage.getFestival().getId(), Feature.CONGESTION);
         LocalDateTime end = to == null ? ApiClock.now() : local(to);
         LocalDateTime start = from == null ? end.minusHours(3) : local(from);
         if (!end.isAfter(start) || start.plusHours(24).isBefore(end)) throw invalid("조회 구간은 24시간 이내로 지정해 주세요.");
@@ -64,8 +68,8 @@ public class CongestionApiController {
     @Operation(summary = "무대 구역 목록", description = "비활성 구역과 마지막 입력자까지 포함합니다.", tags = "관리자 · 혼잡도")
     @Transactional(readOnly = true)
     public ApiResponse<Map<String, Object>> zoneList(@PathVariable long stageId) {
-        access.superAdmin();
-        stages.findById(stageId).orElseThrow(() -> missing("무대"));
+        var stage = stages.findById(stageId).orElseThrow(() -> missing("무대"));
+        festivalAccess.admin(stage.getFestival().getId(), Feature.CONGESTION);
         return ApiResponse.ok(Map.of("serverTime", ApiClock.offset(ApiClock.now()),
                 "zones", zones.findByStage(stageId).stream().map(z -> zoneView(z, true)).toList()));
     }
@@ -74,8 +78,8 @@ public class CongestionApiController {
     @Operation(summary = "무대 구역 등록", description = "무대당 활성 구역은 최대 10개입니다.", tags = "관리자 · 혼잡도")
     @Transactional
     public ResponseEntity<ApiResponse<Map<String, Object>>> createZone(@PathVariable long stageId, @RequestBody ZoneInput input) {
-        access.superAdmin();
         var stage = stages.findById(stageId).orElseThrow(() -> missing("무대"));
+        festivalAccess.admin(stage.getFestival().getId(), Feature.CONGESTION);
         String name = checkName(input.name(), true);
         if (zones.countByStageIdAndActiveTrue(stageId) >= MAX_ACTIVE_ZONES) throw zoneLimit();
         var zone = zones.save(StageZone.builder().stage(stage).name(name)
@@ -87,8 +91,8 @@ public class CongestionApiController {
     @Operation(summary = "무대 구역 수정", description = "이름·순서·활성 여부. 이력이 있는 구역은 삭제 대신 active=false로 숨깁니다.", tags = "관리자 · 혼잡도")
     @Transactional
     public ApiResponse<Map<String, Object>> editZone(@PathVariable long zoneId, @RequestBody ZoneInput input) {
-        access.superAdmin();
         var zone = zones.lock(zoneId).orElseThrow(() -> missing("구역"));
+        festivalAccess.admin(zone.getStage().getFestival().getId(), Feature.CONGESTION);
         String name = checkName(input.name(), false);
         if (Boolean.TRUE.equals(input.active()) && !zone.isActive()
                 && zones.countByStageIdAndActiveTrue(zone.getStage().getId()) >= MAX_ACTIVE_ZONES) throw zoneLimit();
@@ -100,8 +104,8 @@ public class CongestionApiController {
     @Operation(summary = "무대 구역 삭제", description = "혼잡도 이력이 있으면 삭제할 수 없습니다(사후 분석 원자료 보존).", tags = "관리자 · 혼잡도")
     @Transactional
     public ResponseEntity<Void> deleteZone(@PathVariable long zoneId) {
-        access.superAdmin();
         var zone = zones.lock(zoneId).orElseThrow(() -> missing("구역"));
+        festivalAccess.admin(zone.getStage().getFestival().getId(), Feature.CONGESTION);
         if (logs.existsByZoneId(zoneId))
             throw new ContractException(HttpStatus.CONFLICT, "Z002", "혼잡도 이력이 있는 구역은 삭제할 수 없습니다. 비활성으로 바꿔 주세요.");
         zones.delete(zone);
@@ -112,11 +116,13 @@ public class CongestionApiController {
     @Operation(summary = "혼잡도 입력", description = "4단계와 선택 입력인 추정 인원(0~9999). 이력에 추가만 하고 저장 즉시 /topic/congestion으로 해당 구역만 보냅니다.", tags = "관리자 · 혼잡도")
     @Transactional
     public ResponseEntity<ApiResponse<Map<String, Object>>> record(@PathVariable long zoneId, @RequestBody CongestionInput input) {
-        var actor = access.superAdmin();
+        var actor = access.current();
         if (input.level() == null) throw invalid("혼잡도 단계를 선택해 주세요.");
         if (input.estimatedPeople() != null && (input.estimatedPeople() < 0 || input.estimatedPeople() > MAX_PEOPLE))
             throw invalid("추정 인원은 0~9999명으로 입력해 주세요.");
         var zone = zones.lock(zoneId).orElseThrow(() -> missing("구역"));
+        long festivalId = zone.getStage().getFestival().getId();
+        festivalAccess.admin(festivalId, Feature.CONGESTION);
         if (!zone.isActive()) throw new ContractException(HttpStatus.CONFLICT, "Z003", "비활성 구역에는 입력할 수 없습니다.");
         var log = logs.save(CongestionLog.builder().zone(zone).level(input.level()).estimatedPeople(input.estimatedPeople())
                 .recordedBy(actor).recordedAt(ApiClock.now()).build());
@@ -124,20 +130,21 @@ public class CongestionApiController {
         var view = zoneView(zone, false);
         Map<String, Object> event = new LinkedHashMap<>(view);
         event.put("type", "CONGESTION_UPDATED");
-        realtime.congestion(event);
+        realtime.congestion(festivalId, event);
         return ResponseEntity.status(201).body(ApiResponse.ok(zoneView(zone, true)));
     }
 
-    @GetMapping("/admin/analytics/congestion.csv")
+    @GetMapping("/admin/festivals/{festivalId}/analytics/congestion.csv")
     @Operation(summary = "혼잡도 이력 CSV", description = "사후 분석용. UTF-8 BOM 포함, 기본 전체 기간.", tags = "관리자 · 혼잡도")
     @Transactional(readOnly = true)
-    public ResponseEntity<byte[]> exportCsv(@RequestParam(required = false) OffsetDateTime from,
+    public ResponseEntity<byte[]> exportCsv(@PathVariable long festivalId,
+            @RequestParam(required = false) OffsetDateTime from,
             @RequestParam(required = false) OffsetDateTime to) {
-        access.superAdmin();
+        festivalAccess.admin(festivalId, Feature.CONGESTION);
         LocalDateTime start = from == null ? LocalDateTime.of(2000, 1, 1, 0, 0) : local(from);
         LocalDateTime end = to == null ? ApiClock.now() : local(to);
         var csv = new Csv("recorded_at", "stage", "zone", "level", "estimated_people", "recorded_by");
-        for (var l : logs.export(start, end))
+        for (var l : logs.export(festivalId, start, end))
             csv.row(l.getRecordedAt(), l.getZone().getStage().getName(), l.getZone().getName(), l.getLevel(),
                     l.getEstimatedPeople(), l.getRecordedBy() == null ? "" : l.getRecordedBy().getName());
         return csv.download("kufim-congestion.csv");

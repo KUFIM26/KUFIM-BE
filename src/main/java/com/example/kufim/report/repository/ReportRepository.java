@@ -51,4 +51,5 @@ public interface ReportRepository extends JpaRepository<Report, Long> {
                and r.phoneNumber <> '00000000000'
             """)
     List<Report> findPurgeTargets(LocalDateTime beforeAt);
+    boolean existsByFestivalId(Long festivalId);
 }

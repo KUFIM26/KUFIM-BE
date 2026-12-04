@@ -17,8 +17,8 @@ public interface CongestionLogRepository extends JpaRepository<CongestionLog, Lo
     List<CongestionLog> history(long stageId, Long zoneId, LocalDateTime from, LocalDateTime to);
 
     @Query("""
-            select l from CongestionLog l join fetch l.zone z join fetch z.stage left join fetch l.recordedBy
-            where l.recordedAt >= :from and l.recordedAt <= :to
+            select l from CongestionLog l join fetch l.zone z join fetch z.stage s left join fetch l.recordedBy
+            where s.festival.id = :festivalId and l.recordedAt >= :from and l.recordedAt <= :to
             order by l.recordedAt, l.id""")
-    List<CongestionLog> export(LocalDateTime from, LocalDateTime to);
+    List<CongestionLog> export(long festivalId, LocalDateTime from, LocalDateTime to);
 }

@@ -12,4 +12,5 @@ public interface FacilityRepository extends JpaRepository<Facility, Long> {
 
     Optional<Facility> findByIdAndDeletedFalse(Long id);
     java.util.List<Facility> findAllByDeletedFalseOrderByIdAsc();
+    java.util.List<Facility> findAllByFestivalIdAndDeletedFalseOrderByIdAsc(Long festivalId);
 }

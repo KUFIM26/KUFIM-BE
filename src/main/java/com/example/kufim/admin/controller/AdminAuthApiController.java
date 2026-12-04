@@ -2,6 +2,8 @@ package com.example.kufim.admin.controller;
 
 import com.example.kufim.admin.repository.AdminAccountRepository;
 import com.example.kufim.admin.repository.AdminBoothRepository;
+import com.example.kufim.admin.repository.AdminFestivalRepository;
+import com.example.kufim.admin.repository.AdminSchoolRepository;
 import com.example.kufim.common.dto.ApiResponse;
 import com.example.kufim.common.exception.ContractException;
 import com.example.kufim.common.util.ApiClock;
@@ -11,6 +13,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
@@ -33,6 +37,8 @@ public class AdminAuthApiController {
     private final HttpSessionSecurityContextRepository contexts;
     private final AdminAccountRepository accounts;
     private final AdminBoothRepository assignments;
+    private final AdminSchoolRepository schoolAssignments;
+    private final AdminFestivalRepository festivalAssignments;
     private final AdminAccess access;
     private final RequestRateLimiter limiter;
     private final org.springframework.security.crypto.password.PasswordEncoder passwords;
@@ -82,7 +88,9 @@ public class AdminAuthApiController {
         return ResponseEntity.noContent().build();
     }
 
+    // 배정 → 부스 → 축제 → 학교를 타고 들어가므로 세션이 열려 있어야 합니다.
     @GetMapping("/me")
+    @Transactional(readOnly = true)
     public ApiResponse<Map<String, Object>> me() { return ApiResponse.ok(accountInfo(access.current())); }
 
     @PostMapping("/logout")
@@ -93,8 +101,42 @@ public class AdminAuthApiController {
         return ResponseEntity.noContent().build();
     }
 
+    /**
+     * 로그인 후 프런트가 어디로 갈지 정하는 데 쓰는 정보입니다.
+     *
+     * <p>총괄·학교 관리자는 축제 목록이 길어질 수 있어 여기에 담지 않고 {@code /admin/festivals}에서
+     * 받아 갑니다. 축제 관리자와 부스 담당자는 대개 한 축제만 보므로 바로 담아 줍니다.
+     */
     private Map<String, Object> accountInfo(com.example.kufim.admin.entity.AdminAccount account) {
-        return Map.of("accountId", account.getId(), "name", account.getName(), "role", account.getRole(),
-                "managedBoothIds", assignments.findByAdminAccountId(account.getId()).stream().map(a -> a.getBooth().getId()).toList());
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("accountId", account.getId());
+        info.put("name", account.getName());
+        info.put("role", account.getRole());
+        info.put("schools", schoolAssignments.findByAdminAccountId(account.getId()).stream().map(a -> {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("schoolId", a.getSchool().getId());
+            row.put("slug", a.getSchool().getSlug());
+            row.put("name", a.getSchool().getName());
+            return row;
+        }).toList());
+        var festivalRows = new java.util.LinkedHashMap<Long, Map<String, Object>>();
+        festivalAssignments.findByAdminAccountId(account.getId())
+                .forEach(a -> festivalRows.putIfAbsent(a.getFestival().getId(), festivalRow(a.getFestival())));
+        assignments.findByAdminAccountId(account.getId())
+                .forEach(a -> festivalRows.putIfAbsent(a.getBooth().getFestival().getId(),
+                        festivalRow(a.getBooth().getFestival())));
+        info.put("festivals", List.copyOf(festivalRows.values()));
+        info.put("managedBoothIds", assignments.findByAdminAccountId(account.getId()).stream()
+                .map(a -> a.getBooth().getId()).toList());
+        return info;
+    }
+
+    private Map<String, Object> festivalRow(com.example.kufim.festival.entity.Festival festival) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("festivalId", festival.getId());
+        row.put("slug", festival.getSlug());
+        row.put("schoolSlug", festival.getSchool().getSlug());
+        row.put("name", festival.getName());
+        return row;
     }
 }

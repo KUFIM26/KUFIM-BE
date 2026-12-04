@@ -1,5 +1,6 @@
 package com.example.kufim.common.controller;
 
+import com.example.kufim.admin.entity.AdminRole;
 import com.example.kufim.admin.repository.AdminBoothRepository;
 import com.example.kufim.booth.entity.*;
 import com.example.kufim.booth.repository.BoothRepository;
@@ -9,7 +10,8 @@ import com.example.kufim.common.util.ApiClock;
 import com.example.kufim.common.util.EnglishText;
 import com.example.kufim.facility.entity.*;
 import com.example.kufim.facility.repository.FacilityRepository;
-import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.festival.entity.Festival;
+import com.example.kufim.festival.service.FestivalAccess;
 import com.example.kufim.map.entity.*;
 import com.example.kufim.map.repository.MapFloorplanRepository;
 import com.example.kufim.map.repository.MapPinRepository;
@@ -43,13 +45,22 @@ import org.springframework.web.bind.annotation.*;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+/**
+ * 관리자용 축제 콘텐츠 관리 API.
+ *
+ * <p>목록과 등록은 <code>/admin/festivals/{festivalId}/...</code> 아래에 있고, 권한은 그 축제를
+ * 만질 수 있는지로 판단합니다. 요청 본문에 {@code festivalId}를 받지 않습니다. 경로와 본문이
+ * 어긋났을 때 무엇이 맞는지 정하는 규칙이 필요해지는데, 그럴 이유가 없습니다.
+ *
+ * <p>ID로 하나를 고치는 경로는 그대로 두고 권한만 그 대상이 속한 축제 기준으로 봅니다.
+ */
 @RestController
 @RequestMapping("/api/v1/admin")
 @RequiredArgsConstructor
 public class AdminCatalogApiController {
     private final AdminAccess access;
+    private final FestivalAccess festivalAccess;
     private final AdminBoothRepository assignments;
-    private final FestivalRepository festivals;
     private final StageRepository stages;
     private final PerformanceRepository performances;
     private final BoothRepository booths;
@@ -65,37 +76,39 @@ public class AdminCatalogApiController {
     public record PinInput(@NotNull @DecimalMin("0.00") @DecimalMax("100.00") BigDecimal xPercent,
                            @NotNull @DecimalMin("0.00") @DecimalMax("100.00") BigDecimal yPercent) {}
     // `...En` 필드는 모두 선택입니다. 보내지 않으면 기존 값을 유지하고, 빈 문자열이면 지웁니다.
-    public record PerformanceInput(Long festivalId, Long stageId, String title, String titleEn, PerformanceType type,
+    public record PerformanceInput(Long stageId, String title, String titleEn, PerformanceType type,
             String description, String descriptionEn, String additionalDescription, String castMembers, String setlist,
             OffsetDateTime startAt, OffsetDateTime endAt, Integer displayOrder) {}
-    public record BoothInput(Long festivalId, String name, String nameEn, OrganizerType organizerType, BoothPeriod period,
+    public record BoothInput(String name, String nameEn, OrganizerType organizerType, BoothPeriod period,
             String place, String placeEn, String description, String descriptionEn, String operatingHours,
             Boolean waitingEnabled, @Valid PinInput pin) {}
-    public record FacilityInput(Long festivalId, FacilityType type, String name, String nameEn, String description,
+    public record FacilityInput(FacilityType type, String name, String nameEn, String description,
             String place, String placeEn, String operatingHours, @Valid PinInput pin) {}
     public record NoticeInput(String title, String titleEn, String content, String contentEn, NoticeCategory category) {}
-    public record StageInput(Long festivalId, String name, String nameEn, String description, Integer displayOrder) {}
+    public record StageInput(String name, String nameEn, String description, Integer displayOrder) {}
     public record EntryInput(@NotNull EntryStatus entryStatus) {}
 
-    @GetMapping("/performances")
+    // ------------------------------------------------------------ 무대 프로그램
+
+    @GetMapping("/festivals/{festivalId}/performances")
     @Operation(summary = "무대 프로그램 목록", tags = "관리자 · 무대 프로그램")
     @Transactional(readOnly = true)
-    public ApiResponse<List<Map<String, Object>>> performances(@RequestParam(required = false) LocalDate date,
-            @RequestParam(required = false) Long stageId) {
-        access.superAdmin();
-        return ApiResponse.ok(performances.findAllByDeletedFalseOrderByStartAtAsc().stream()
+    public ApiResponse<List<Map<String, Object>>> performances(@PathVariable long festivalId,
+            @RequestParam(required = false) LocalDate date, @RequestParam(required = false) Long stageId) {
+        festivalAccess.admin(festivalId);
+        return ApiResponse.ok(performances.findAllByFestivalIdAndDeletedFalseOrderByStartAtAsc(festivalId).stream()
                 .filter(p -> date == null || p.getStartAt().toLocalDate().equals(date))
                 .filter(p -> stageId == null || p.getStage().getId().equals(stageId))
                 .map(this::performanceView).toList());
     }
-    @PostMapping("/performances")
-    @Operation(summary = "무대 프로그램 등록", description = "관리자 화면의 무대 프로그램 등록. 기존 무대의 stageId와 축제 festivalId를 지정합니다.", tags = "관리자 · 무대 프로그램")
+    @PostMapping("/festivals/{festivalId}/performances")
+    @Operation(summary = "무대 프로그램 등록", description = "그 축제의 무대 stageId를 지정합니다.", tags = "관리자 · 무대 프로그램")
     @Transactional
-    public ResponseEntity<ApiResponse<Map<String, Object>>> createPerformance(@RequestBody PerformanceInput input) {
-        access.superAdmin();
-        if (input.festivalId() == null || input.stageId() == null || blank(input.title()) || input.title().length() > 15
+    public ResponseEntity<ApiResponse<Map<String, Object>>> createPerformance(@PathVariable long festivalId,
+            @RequestBody PerformanceInput input) {
+        var festival = festivalAccess.admin(festivalId);
+        if (input.stageId() == null || blank(input.title()) || input.title().length() > 15
                 || input.type() == null || input.startAt() == null || input.endAt() == null) throw invalid();
-        var festival = festivals.findById(input.festivalId()).orElseThrow(() -> missing("축제"));
         var stage = stages.findById(input.stageId()).orElseThrow(() -> missing("무대"));
         if (!stage.getFestival().getId().equals(festival.getId())) throw invalid();
         checkTime(input.startAt(), input.endAt());
@@ -111,9 +124,8 @@ public class AdminCatalogApiController {
     @Operation(summary = "무대 프로그램 수정", tags = "관리자 · 무대 프로그램")
     @Transactional
     public ApiResponse<Map<String, Object>> editPerformance(@PathVariable long id, @RequestBody PerformanceInput input) {
-        access.superAdmin();
         var p = performances.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("공연"));
-        if (input.festivalId() != null && !input.festivalId().equals(p.getFestival().getId())) throw invalid();
+        access.festival(p.getFestival().getId());
         var stage = input.stageId() == null ? null : stages.findById(input.stageId()).orElseThrow(() -> missing("무대"));
         if (stage != null && !stage.getFestival().getId().equals(p.getFestival().getId())) throw invalid();
         if (input.title() != null && (blank(input.title()) || input.title().length() > 15)) throw invalid();
@@ -129,27 +141,35 @@ public class AdminCatalogApiController {
     @Operation(summary = "무대 프로그램 삭제", tags = "관리자 · 무대 프로그램")
     @Transactional
     public ResponseEntity<Void> deletePerformance(@PathVariable long id) {
-        access.superAdmin(); performances.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("공연")).delete();
+        var p = performances.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("공연"));
+        access.festival(p.getFestival().getId());
+        p.delete();
         return ResponseEntity.noContent().build();
     }
 
-    @GetMapping("/booths")
-    @Operation(summary = "부스 프로그램 목록", tags = "관리자 · 부스 프로그램")
+    // ------------------------------------------------------------ 부스
+
+    @GetMapping("/festivals/{festivalId}/booths")
+    @Operation(summary = "부스 프로그램 목록", description = "부스 담당자는 자기에게 배정된 부스만 받습니다.", tags = "관리자 · 부스 프로그램")
     @Transactional(readOnly = true)
-    public ApiResponse<List<Map<String, Object>>> booths() {
+    public ApiResponse<List<Map<String, Object>>> booths(@PathVariable long festivalId) {
         var actor = access.current();
-        var allowed = assignments.findByAdminAccountId(actor.getId()).stream().map(a -> a.getBooth().getId()).collect(java.util.stream.Collectors.toSet());
-        return ApiResponse.ok(booths.findAllByDeletedFalseOrderByIdAsc().stream()
-                .filter(b -> actor.getRole() == com.example.kufim.admin.entity.AdminRole.SUPER_ADMIN || allowed.contains(b.getId()))
-                .map(this::boothView).toList());
+        boolean boothAdmin = actor.getRole() == AdminRole.BOOTH_ADMIN;
+        if (!boothAdmin) festivalAccess.admin(festivalId);
+        var allowed = assignments.findByAdminAccountId(actor.getId()).stream()
+                .map(a -> a.getBooth().getId()).collect(java.util.stream.Collectors.toSet());
+        var rows = booths.findAllByFestivalIdAndDeletedFalseOrderByIdAsc(festivalId).stream()
+                .filter(b -> !boothAdmin || allowed.contains(b.getId())).map(this::boothView).toList();
+        // 배정이 전혀 없는 부스 담당자가 다른 축제를 넘겨봐도 빈 목록만 받습니다.
+        return ApiResponse.ok(rows);
     }
-    @PostMapping("/booths")
-    @Operation(summary = "부스 프로그램 등록", description = "관리자 화면의 부스 프로그램 등록. 시설 탭의 항목은 /admin/facilities로 등록합니다.", tags = "관리자 · 부스 프로그램")
+    @PostMapping("/festivals/{festivalId}/booths")
+    @Operation(summary = "부스 프로그램 등록", tags = "관리자 · 부스 프로그램")
     @Transactional
-    public ResponseEntity<ApiResponse<Map<String, Object>>> createBooth(@RequestBody @Valid BoothInput input) {
-        access.superAdmin();
-        if (input.festivalId() == null || blank(input.name()) || blank(input.place()) || input.organizerType() == null || input.period() == null) throw invalid();
-        var festival = festivals.findById(input.festivalId()).orElseThrow(() -> missing("축제"));
+    public ResponseEntity<ApiResponse<Map<String, Object>>> createBooth(@PathVariable long festivalId,
+            @RequestBody @Valid BoothInput input) {
+        var festival = festivalAccess.admin(festivalId);
+        if (blank(input.name()) || blank(input.place()) || input.organizerType() == null || input.period() == null) throw invalid();
         checkBoothEnglish(input);
         var b = booths.save(Booth.builder().festival(festival).name(input.name()).nameEn(EnglishText.of(input.nameEn()))
                 .organizerType(input.organizerType()).period(input.period())
@@ -157,17 +177,16 @@ public class AdminCatalogApiController {
                 .description(input.description()).descriptionEn(EnglishText.of(input.descriptionEn()))
                 .operatingHours(input.operatingHours())
                 .waitingEnabled(Boolean.TRUE.equals(input.waitingEnabled())).boothCode(code()).qrIssuedAt(ApiClock.now()).build());
-        if (input.pin() != null) setPin(MapTargetType.BOOTH, b.getId(), b.getFestival().getId(), input.pin());
+        if (input.pin() != null) setPin(MapTargetType.BOOTH, b.getId(), festivalId, input.pin());
         return ResponseEntity.status(201).body(ApiResponse.ok(boothView(b)));
     }
     @PatchMapping("/booths/{id}")
     @Operation(summary = "부스 프로그램 수정", description = "pin 생략 시 기존 위치 유지, pin:null이면 위치 해제", tags = "관리자 · 부스 프로그램")
     @Transactional
     public ApiResponse<Map<String, Object>> editBooth(@PathVariable long id, @RequestBody JsonNode body) {
-        access.superAdmin();
         BoothInput input = json.treeToValue(body, BoothInput.class);
         var b = booths.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("부스"));
-        if (input.festivalId() != null && !input.festivalId().equals(b.getFestival().getId())) throw invalid();
+        access.festival(b.getFestival().getId());
         if (input.name() != null && blank(input.name()) || input.place() != null && blank(input.place())) throw invalid();
         checkBoothEnglish(input);
         b.edit(input.name(), input.nameEn(), input.organizerType(), input.period(), input.place(), input.placeEn(),
@@ -180,42 +199,44 @@ public class AdminCatalogApiController {
     @Operation(summary = "부스 프로그램 삭제", tags = "관리자 · 부스 프로그램")
     @Transactional
     public ResponseEntity<Void> deleteBooth(@PathVariable long id) {
-        access.superAdmin();
         var b = booths.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("부스"));
+        access.festival(b.getFestival().getId());
         if (waitings.countByBoothIdAndStatus(id, WaitingStatus.WAITING) + waitings.countByBoothIdAndStatus(id, WaitingStatus.CALLED) > 0)
             throw new ContractException(HttpStatus.CONFLICT, "W001", "활성 대기표가 있어 삭제할 수 없습니다.");
         b.delete(); pins.findByTargetTypeAndTargetId(MapTargetType.BOOTH, id).ifPresent(pins::delete);
         return ResponseEntity.noContent().build();
     }
 
-    @GetMapping("/facilities")
+    // ------------------------------------------------------------ 시설
+
+    @GetMapping("/festivals/{festivalId}/facilities")
     @Transactional(readOnly = true)
-    public ApiResponse<List<Map<String, Object>>> facilities() {
-        access.superAdmin();
-        return ApiResponse.ok(facilities.findAllByDeletedFalseOrderByIdAsc().stream().map(this::facilityView).toList());
+    public ApiResponse<List<Map<String, Object>>> facilities(@PathVariable long festivalId) {
+        festivalAccess.admin(festivalId);
+        return ApiResponse.ok(facilities.findAllByFestivalIdAndDeletedFalseOrderByIdAsc(festivalId).stream()
+                .map(this::facilityView).toList());
     }
-    @PostMapping("/facilities")
+    @PostMapping("/festivals/{festivalId}/facilities")
     @Transactional
-    public ResponseEntity<ApiResponse<Map<String, Object>>> createFacility(@RequestBody @Valid FacilityInput input) {
-        access.superAdmin();
-        if (input.festivalId() == null || input.type() == null || blank(input.name()) || blank(input.place())) throw invalid();
-        var festival = festivals.findById(input.festivalId()).orElseThrow(() -> missing("축제"));
+    public ResponseEntity<ApiResponse<Map<String, Object>>> createFacility(@PathVariable long festivalId,
+            @RequestBody @Valid FacilityInput input) {
+        var festival = festivalAccess.admin(festivalId);
+        if (input.type() == null || blank(input.name()) || blank(input.place())) throw invalid();
         checkFacilityEnglish(input);
         var f = facilities.save(Facility.builder().festival(festival).type(input.type())
                 .name(input.name()).nameEn(EnglishText.of(input.nameEn()))
                 .description(input.description())
                 .place(input.place()).placeEn(EnglishText.of(input.placeEn()))
                 .operatingHours(input.operatingHours()).build());
-        if (input.pin() != null) setPin(MapTargetType.FACILITY, f.getId(), f.getFestival().getId(), input.pin());
+        if (input.pin() != null) setPin(MapTargetType.FACILITY, f.getId(), festivalId, input.pin());
         return ResponseEntity.status(201).body(ApiResponse.ok(facilityView(f)));
     }
     @PatchMapping("/facilities/{id}")
     @Transactional
     public ApiResponse<Map<String, Object>> editFacility(@PathVariable long id, @RequestBody JsonNode body) {
-        access.superAdmin();
         FacilityInput input = json.treeToValue(body, FacilityInput.class);
         var f = facilities.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("시설"));
-        if (input.festivalId() != null && !input.festivalId().equals(f.getFestival().getId())) throw invalid();
+        access.festival(f.getFestival().getId());
         checkFacilityEnglish(input);
         f.edit(input.type(), input.name(), input.nameEn(), input.description(), input.place(), input.placeEn(),
                 input.operatingHours());
@@ -226,24 +247,29 @@ public class AdminCatalogApiController {
     @DeleteMapping("/facilities/{id}")
     @Transactional
     public ResponseEntity<Void> deleteFacility(@PathVariable long id) {
-        access.superAdmin(); facilities.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("시설")).delete();
+        var f = facilities.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("시설"));
+        access.festival(f.getFestival().getId());
+        f.delete();
         pins.findByTargetTypeAndTargetId(MapTargetType.FACILITY, id).ifPresent(pins::delete);
         return ResponseEntity.noContent().build();
     }
 
-    @GetMapping("/notices")
+    // ------------------------------------------------------------ 공지
+
+    @GetMapping("/festivals/{festivalId}/notices")
     @Transactional(readOnly = true)
-    public ApiResponse<List<Map<String, Object>>> notices() {
-        access.superAdmin();
-        return ApiResponse.ok(notices.findAllByDeletedFalseAndPublishedAtLessThanEqualOrderByPublishedAtDesc(ApiClock.now())
+    public ApiResponse<List<Map<String, Object>>> notices(@PathVariable long festivalId) {
+        festivalAccess.admin(festivalId);
+        return ApiResponse.ok(notices.findAllByFestivalIdAndDeletedFalseOrderByPublishedAtDesc(festivalId)
                 .stream().map(this::noticeView).toList());
     }
-    @PostMapping("/notices")
+    @PostMapping("/festivals/{festivalId}/notices")
     @Transactional
-    public ResponseEntity<ApiResponse<Map<String, Object>>> createNotice(@RequestBody NoticeInput input) {
-        var actor = access.superAdmin();
+    public ResponseEntity<ApiResponse<Map<String, Object>>> createNotice(@PathVariable long festivalId,
+            @RequestBody NoticeInput input) {
+        var festival = festivalAccess.admin(festivalId);
+        var actor = access.current();
         if (blank(input.title()) || input.title().length() > 25 || blank(input.content()) || input.category() == null) throw invalid();
-        var festival = festivals.findAll().stream().max(Comparator.comparingLong(f -> f.getId())).orElseThrow(() -> missing("축제"));
         checkNoticeEnglish(input);
         var n = notices.save(Notice.builder().festival(festival)
                 .title(input.title()).titleEn(EnglishText.of(input.titleEn()))
@@ -251,42 +277,48 @@ public class AdminCatalogApiController {
                 .category(input.category()).publishedAt(ApiClock.now()).createdBy(actor).build());
         notifications.save(Notification.builder().festival(festival).type(NotificationType.NOTICE).notice(n)
                 .title(n.getTitle()).body(n.getContent()).build());
-        realtime.notice("NOTICE_PUBLISHED", n.getId());
+        realtime.notice(festivalId, "NOTICE_PUBLISHED", n.getId());
         return ResponseEntity.status(201).body(ApiResponse.ok(noticeView(n)));
     }
     @PatchMapping("/notices/{id}")
     @Transactional
     public ApiResponse<Map<String, Object>> editNotice(@PathVariable long id, @RequestBody NoticeInput input) {
-        access.superAdmin();
         var n = notices.findById(id).filter(row -> !row.isDeleted()).orElseThrow(() -> missing("공지"));
+        access.festival(n.getFestival().getId());
         if (input.title() != null && (blank(input.title()) || input.title().length() > 25)) throw invalid();
         checkNoticeEnglish(input);
         n.edit(input.category(), input.title(), input.titleEn(), input.content(), input.contentEn());
         notifications.findByNoticeId(id).ifPresent(notification -> notification.updateContent(n.getTitle(), n.getContent()));
-        realtime.notice("NOTICE_UPDATED", n.getId());
+        realtime.notice(n.getFestival().getId(), "NOTICE_UPDATED", n.getId());
         return ApiResponse.ok(noticeView(n));
     }
     @DeleteMapping("/notices/{id}")
     @Transactional
     public ResponseEntity<Void> deleteNotice(@PathVariable long id) {
-        access.superAdmin(); notices.findById(id).filter(row -> !row.isDeleted()).orElseThrow(() -> missing("공지")).delete();
-        realtime.notice("NOTICE_REMOVED", id);
+        var n = notices.findById(id).filter(row -> !row.isDeleted()).orElseThrow(() -> missing("공지"));
+        access.festival(n.getFestival().getId());
+        n.delete();
+        realtime.notice(n.getFestival().getId(), "NOTICE_REMOVED", id);
         return ResponseEntity.noContent().build();
     }
 
-    @GetMapping("/stages")
+    // ------------------------------------------------------------ 무대
+
+    @GetMapping("/festivals/{festivalId}/stages")
     @Operation(summary = "무대 목록", tags = "관리자 · 무대")
     @Transactional(readOnly = true)
-    public ApiResponse<List<Map<String, Object>>> stages() {
-        access.superAdmin(); return ApiResponse.ok(stages.findAll().stream().map(this::stageView).toList());
+    public ApiResponse<List<Map<String, Object>>> stages(@PathVariable long festivalId) {
+        festivalAccess.admin(festivalId);
+        return ApiResponse.ok(stages.findAllByFestivalIdOrderByDisplayOrderAscIdAsc(festivalId).stream()
+                .map(this::stageView).toList());
     }
-    @PostMapping("/stages")
-    @Operation(summary = "무대 등록", description = "공연 장소인 무대 자체를 등록합니다. 무대 프로그램 등록은 /admin/performances를 사용합니다.", tags = "관리자 · 무대")
+    @PostMapping("/festivals/{festivalId}/stages")
+    @Operation(summary = "무대 등록", description = "공연 장소인 무대 자체를 등록합니다. 프로그램 등록은 performances를 씁니다.", tags = "관리자 · 무대")
     @Transactional
-    public ResponseEntity<ApiResponse<Map<String, Object>>> createStage(@RequestBody StageInput input) {
-        access.superAdmin();
-        if (input.festivalId() == null || blank(input.name())) throw invalid();
-        var festival = festivals.findById(input.festivalId()).orElseThrow(() -> missing("축제"));
+    public ResponseEntity<ApiResponse<Map<String, Object>>> createStage(@PathVariable long festivalId,
+            @RequestBody StageInput input) {
+        var festival = festivalAccess.admin(festivalId);
+        if (blank(input.name())) throw invalid();
         EnglishText.checkLength(input.nameEn(), 40, "무대 이름");
         var stage = stages.save(Stage.builder().festival(festival).name(input.name())
                 .nameEn(EnglishText.of(input.nameEn())).description(input.description())
@@ -297,28 +329,34 @@ public class AdminCatalogApiController {
     @Operation(summary = "무대 수정", tags = "관리자 · 무대")
     @Transactional
     public ApiResponse<Map<String, Object>> editStage(@PathVariable long id, @RequestBody StageInput input) {
-        access.superAdmin(); var s = stages.findById(id).orElseThrow(() -> missing("무대"));
-        if (input.festivalId() != null && !input.festivalId().equals(s.getFestival().getId())) throw invalid();
+        var s = stages.findById(id).orElseThrow(() -> missing("무대"));
+        access.festival(s.getFestival().getId());
         EnglishText.checkLength(input.nameEn(), 40, "무대 이름");
-        s.edit(input.name(), input.nameEn(), input.description(), input.displayOrder()); return ApiResponse.ok(stageView(s));
+        s.edit(input.name(), input.nameEn(), input.description(), input.displayOrder());
+        return ApiResponse.ok(stageView(s));
     }
     @PatchMapping("/stages/{id}/entry-status")
     @Operation(summary = "무대 입장 상태 변경", tags = "관리자 · 무대")
     @Transactional
     public ApiResponse<Map<String, Object>> entry(@PathVariable long id, @RequestBody @Valid EntryInput input) {
-        access.superAdmin(); var s = stages.findById(id).orElseThrow(() -> missing("무대"));
-        s.entry(input.entryStatus()); return ApiResponse.ok(stageView(s));
+        var s = stages.findById(id).orElseThrow(() -> missing("무대"));
+        access.festival(s.getFestival().getId());
+        s.entry(input.entryStatus());
+        return ApiResponse.ok(stageView(s));
     }
     @DeleteMapping("/stages/{id}")
     @Operation(summary = "무대 삭제", tags = "관리자 · 무대")
     @Transactional
     public ResponseEntity<Void> deleteStage(@PathVariable long id) {
-        access.superAdmin();
         var stage = stages.findById(id).orElseThrow(() -> missing("무대"));
-        if (performances.findAll().stream().anyMatch(p -> p.getStage().getId().equals(id)))
-            throw new ContractException(HttpStatus.CONFLICT,"C001","연결된 공연이 있어 무대를 삭제할 수 없습니다.");
-        stages.delete(stage); return ResponseEntity.noContent().build();
+        access.festival(stage.getFestival().getId());
+        if (performances.existsByStageIdAndDeletedFalse(id))
+            throw new ContractException(HttpStatus.CONFLICT,"ST01","연결된 공연이 있어 무대를 삭제할 수 없습니다.");
+        stages.delete(stage);
+        return ResponseEntity.noContent().build();
     }
+
+    // ------------------------------------------------------------ 내부
 
     private void setPin(MapTargetType type, long targetId, long festivalId, PinInput input) {
         if (input.xPercent() == null || input.yPercent() == null || input.xPercent().compareTo(BigDecimal.ZERO) < 0
@@ -367,7 +405,8 @@ public class AdminCatalogApiController {
     }
     private Map<String, Object> noticeView(Notice n) {
         Map<String, Object> view = new LinkedHashMap<>();
-        view.put("noticeId", n.getId()); view.put("title", n.getTitle()); view.put("titleEn", n.getTitleEn());
+        view.put("noticeId", n.getId()); view.put("festivalId", n.getFestival().getId());
+        view.put("title", n.getTitle()); view.put("titleEn", n.getTitleEn());
         view.put("content", n.getContent()); view.put("contentEn", n.getContentEn());
         view.put("category", n.getCategory()); view.put("publishedAt", ApiClock.offset(n.getPublishedAt()));
         return view;

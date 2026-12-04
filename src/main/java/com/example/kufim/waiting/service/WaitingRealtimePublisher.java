@@ -31,12 +31,17 @@ public class WaitingRealtimePublisher {
             messaging.convertAndSend("/topic/admin/booth/" + boothId + "/waiting", (Object) Map.of("type", "WAITING_LIST_CHANGED", "boothId", boothId));
         });
     }
-    /** 바뀐 구역 하나만 보냅니다. 1,000명에게 전체 스냅샷을 보내지 않습니다(STG-005). */
-    public void congestion(Map<String, Object> zone) {
-        afterCommit(() -> messaging.convertAndSend("/topic/congestion", (Object) zone));
+    /**
+     * 바뀐 구역 하나만 보냅니다. 1,000명에게 전체 스냅샷을 보내지 않습니다(STG-005).
+     *
+     * <p>토픽에 축제를 넣습니다. 넣지 않으면 다른 학교 축제를 보고 있는 사람에게도 전달됩니다.
+     */
+    public void congestion(long festivalId, Map<String, Object> zone) {
+        afterCommit(() -> messaging.convertAndSend("/topic/festivals/" + festivalId + "/congestion", (Object) zone));
     }
-    public void notice(String action, long id) {
-        afterCommit(() -> messaging.convertAndSend("/topic/notice", (Object) Map.of("type", action, "noticeId", id)));
+    public void notice(long festivalId, String action, long id) {
+        afterCommit(() -> messaging.convertAndSend("/topic/festivals/" + festivalId + "/notice",
+                (Object) Map.of("type", action, "noticeId", id)));
     }
     private void afterCommit(Runnable work) {
         if (TransactionSynchronizationManager.isSynchronizationActive())

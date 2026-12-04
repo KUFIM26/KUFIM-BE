@@ -30,11 +30,16 @@ public class SecurityConfig {
                 .securityContext(context -> context.securityContextRepository(repository))
                 .csrf(csrf -> csrf.csrfTokenRepository(CookieCsrfTokenRepository.withHttpOnlyFalse())
                         .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())
-                        .ignoringRequestMatchers("/api/v1/admin/auth/login", "/api/v1/booths/*/waitings", "/api/v1/waitings/**", "/api/v1/notifications/**", "/api/v1/reports/**"))
+                        // 로그인 없이 쓰는 방문자 쓰기 요청. 세션이 없어 CSRF로 보호할 대상이 아닙니다.
+                        .ignoringRequestMatchers("/api/v1/admin/auth/login",
+                                "/api/v1/booths/*/waitings", "/api/v1/waitings/**",
+                                "/api/v1/notifications/**", "/api/v1/reports/**",
+                                "/api/v1/festivals/*/reports", "/api/v1/festivals/*/notifications/**"))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/error", "/ws", "/ws/**").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/admin/auth/login").permitAll()
-                        .requestMatchers("/api/v1/admin/**").hasAnyRole("SUPER_ADMIN", "BOOTH_ADMIN")
+                        .requestMatchers("/api/v1/admin/**")
+                        .hasAnyRole("SUPER_ADMIN", "SCHOOL_ADMIN", "FESTIVAL_ADMIN", "BOOTH_ADMIN")
                         .requestMatchers("/api/v1/**").permitAll()
                         .anyRequest().denyAll())
                 .httpBasic(basic -> basic.disable())

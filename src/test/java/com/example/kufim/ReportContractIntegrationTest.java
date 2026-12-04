@@ -5,6 +5,8 @@ import com.example.kufim.admin.entity.AdminRole;
 import com.example.kufim.admin.repository.AdminAccountRepository;
 import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -40,6 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ReportContractIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired AdminAccountRepository accounts;
     @Autowired PasswordEncoder encoder;
     @Autowired ObjectMapper json;
@@ -48,14 +51,19 @@ class ReportContractIntegrationTest {
 
     record Session(List<String> cookies, String csrf) {}
 
+    private long festivalId;
+
     @BeforeAll
     void fixture() {
         accounts.saveAndFlush(AdminAccount.builder().loginId("report-super")
                 .passwordHash(encoder.encode("super-password-1"))
                 .name("상황실").role(AdminRole.SUPER_ADMIN).build());
-        festivals.saveAndFlush(Festival.builder().name("신고 테스트 축제")
-                .startAt(LocalDateTime.of(2026, 10, 28, 9, 0))
-                .endAt(LocalDateTime.of(2026, 10, 30, 23, 59)).build());
+        var school = schools.saveAndFlush(School.builder().slug("report-univ").name("신고 테스트 대학교").build());
+        // 종료된 축제는 접수를 받지 않습니다(409 F003). 접수 흐름을 보려면 진행 중이어야 합니다.
+        festivalId = festivals.saveAndFlush(Festival.builder().school(school).slug("f-report")
+                .name("신고 테스트 축제").isPublic(true)
+                .startAt(LocalDateTime.now().minusDays(1))
+                .endAt(LocalDateTime.now().plusDays(30)).build()).getId();
     }
 
     @Test
@@ -95,7 +103,7 @@ class ReportContractIntegrationTest {
         assertThat(mine.has("phoneNumber")).isFalse();
 
         // 상태가 바뀔 때마다 알림이 쌓였는지 확인한다(접수·처리 중·완료).
-        var notifications = data(get("/api/v1/notifications", token), 200);
+        var notifications = data(get("/api/v1/festivals/" + festivalId + "/notifications", token), 200);
         long forThisReport = 0;
         for (JsonNode n : notifications.path("content"))
             if (n.path("reportId").asLong(0) == reportId) forThisReport++;
@@ -120,7 +128,7 @@ class ReportContractIntegrationTest {
         register(token, "LOST_ITEM", "가방을 잃어버렸어요");
         var admin = login();
 
-        var filtered = data(send("GET", "/api/v1/admin/reports?category=LOST_ITEM&size=50", null, admin), 200);
+        var filtered = data(send("GET", "/api/v1/admin/festivals/" + festivalId + "/reports?category=LOST_ITEM&size=50", null, admin), 200);
         assertThat(filtered.path("content").size()).isGreaterThanOrEqualTo(1);
         for (JsonNode r : filtered.path("content"))
             assertThat(r.path("category").asString()).isEqualTo("LOST_ITEM");
@@ -148,7 +156,7 @@ class ReportContractIntegrationTest {
         var body = """
                 {"category":"%s","title":"%s","reporterName":"테스터","phoneNumber":"01000000000",
                  "place":"청심대 앞","content":"통합 테스트","privacyConsent":true}""".formatted(category, title);
-        var res = client.send(HttpRequest.newBuilder(URI.create(url("/api/v1/reports")))
+        var res = client.send(HttpRequest.newBuilder(URI.create(url("/api/v1/festivals/" + festivalId + "/reports")))
                 .header("Content-Type", "application/json").header("X-Client-Token", token)
                 .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
         return data(res, 201).path("reportId").asLong();

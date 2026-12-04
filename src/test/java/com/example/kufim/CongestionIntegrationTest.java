@@ -5,6 +5,8 @@ import com.example.kufim.admin.entity.AdminRole;
 import com.example.kufim.admin.repository.AdminAccountRepository;
 import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import com.example.kufim.stage.entity.Stage;
 import com.example.kufim.stage.repository.StageRepository;
 import java.net.URI;
@@ -34,12 +36,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 class CongestionIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired StageRepository stages;
     @Autowired AdminAccountRepository accounts;
     @Autowired PasswordEncoder encoder;
     @Autowired ObjectMapper json;
 
     private final HttpClient client = HttpClient.newHttpClient();
+    private long festivalId;
     private long stageId;
     private Session superAdmin;
     private Session boothAdmin;
@@ -52,8 +56,11 @@ class CongestionIntegrationTest {
                 .name("혼잡도 관리자").role(AdminRole.SUPER_ADMIN).build());
         accounts.saveAndFlush(AdminAccount.builder().loginId("congestion-booth").passwordHash(encoder.encode("pw-123456"))
                 .name("부스 운영자").role(AdminRole.BOOTH_ADMIN).build());
-        var festival = festivals.saveAndFlush(Festival.builder().name("혼잡도 축제")
+        var school = schools.saveAndFlush(School.builder().slug("congestion-univ").name("혼잡도 대학교").build());
+        var festival = festivals.saveAndFlush(Festival.builder().school(school).slug("f-congestion")
+                .name("혼잡도 축제").isPublic(true)
                 .startAt(LocalDateTime.of(2026, 10, 1, 9, 0)).endAt(LocalDateTime.of(2026, 12, 31, 23, 0)).build());
+        festivalId = festival.getId();
         stageId = stages.saveAndFlush(Stage.builder().festival(festival).name("혼잡도 무대").displayOrder(1).build()).getId();
         superAdmin = login("congestion-super");
         boothAdmin = login("congestion-booth");
@@ -70,7 +77,7 @@ class CongestionIntegrationTest {
         // 같은 값 재입력도 허용(STG-002), 인원은 선택 입력(STG-003)
         data(send("POST", "/api/v1/admin/zones/" + zoneId + "/congestion", "{\"level\":\"VERY_CROWDED\"}", superAdmin), 201);
 
-        var publicStages = send("GET", "/api/v1/stages", null, null);
+        var publicStages = send("GET", "/api/v1/festivals/" + festivalId + "/stages", null, null);
         assertThat(publicStages.statusCode()).isEqualTo(200);
         assertThat(publicStages.body()).doesNotContain("혼잡도 관리자", "recordedBy");
         JsonNode stage = null;
@@ -90,10 +97,10 @@ class CongestionIntegrationTest {
         // 이력이 있으면 삭제 불가, 비활성화하면 공개 목록에서 사라지고 입력도 막힘
         assertThat(error(send("DELETE", "/api/v1/admin/zones/" + zoneId, null, superAdmin), 409)).isEqualTo("Z002");
         data(send("PATCH", "/api/v1/admin/zones/" + zoneId, "{\"active\":false}", superAdmin), 200);
-        assertThat(send("GET", "/api/v1/stages", null, null).body()).doesNotContain("스탠딩 A구역");
+        assertThat(send("GET", "/api/v1/festivals/" + festivalId + "/stages", null, null).body()).doesNotContain("스탠딩 A구역");
         assertThat(error(send("POST", "/api/v1/admin/zones/" + zoneId + "/congestion", "{\"level\":\"SMOOTH\"}", superAdmin), 409)).isEqualTo("Z003");
 
-        var csv = client.send(request("GET", "/api/v1/admin/analytics/congestion.csv", null, superAdmin), HttpResponse.BodyHandlers.ofByteArray());
+        var csv = client.send(request("GET", "/api/v1/admin/festivals/" + festivalId + "/analytics/congestion.csv", null, superAdmin), HttpResponse.BodyHandlers.ofByteArray());
         assertThat(csv.statusCode()).isEqualTo(200);
         assertThat(csv.headers().firstValue("Content-Type").orElse("")).startsWith("text/csv");
         var text = new String(csv.body(), StandardCharsets.UTF_8);
@@ -116,7 +123,7 @@ class CongestionIntegrationTest {
         // 세션 없는 쓰기는 CSRF 단계에서 403, 세션 없는 조회는 401
         assertThat(send("POST", record, "{\"level\":\"SMOOTH\"}", null).statusCode()).isEqualTo(403);
         assertThat(send("GET", path, null, null).statusCode()).isEqualTo(401);
-        assertThat(send("GET", "/api/v1/admin/analytics/congestion.csv", null, boothAdmin).statusCode()).isEqualTo(403);
+        assertThat(send("GET", "/api/v1/admin/festivals/" + festivalId + "/analytics/congestion.csv", null, boothAdmin).statusCode()).isEqualTo(403);
 
         // 이력이 없으면 삭제할 수 있다
         long empty = data(send("POST", path, "{\"name\":\"임시 구역\"}", superAdmin), 201).path("zoneId").asLong();

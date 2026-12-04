@@ -11,6 +11,8 @@ import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
 import com.example.kufim.map.entity.MapFloorplan;
 import com.example.kufim.map.repository.MapFloorplanRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import com.example.kufim.waiting.service.WaitingWorkflowService;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -35,6 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class WaitingContractIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired BoothRepository booths;
     @Autowired AdminAccountRepository accounts;
     @Autowired AdminBoothRepository assignments;
@@ -50,7 +53,11 @@ class WaitingContractIntegrationTest {
 
     @BeforeEach
     void fixture() {
-        var festival = festivals.saveAndFlush(Festival.builder().name("계약 검증 축제")
+        // @BeforeEach라 테스트마다 새로 만들어집니다. 슬러그가 겹치지 않게 임의값을 씁니다.
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        var school = schools.saveAndFlush(School.builder().slug("contract-" + tag).name("계약 검증 대학교").build());
+        var festival = festivals.saveAndFlush(Festival.builder().school(school).slug("f-" + tag)
+                .name("계약 검증 축제").isPublic(true)
                 .startAt(LocalDateTime.now().minusDays(1)).endAt(LocalDateTime.now().plusDays(1)).build());
         festivalId = festival.getId();
         first = booths.saveAndFlush(Booth.builder().festival(festival).name("첫 부스")
@@ -73,7 +80,7 @@ class WaitingContractIntegrationTest {
                 .contains("\"code\":\"W001\"", id);
         assertThat(post(second, other, "{\"studentNumber\":\"202300013\",\"phoneNumber\":\"01012345679\",\"partySize\":2,\"privacyConsent\":true}").statusCode())
                 .isEqualTo(201);
-        assertThat(get("/api/v1/waitings/me", token).body()).contains(id).doesNotContain("01012345678", "202300012");
+        assertThat(get("/api/v1/festivals/" + festivalId + "/waitings/me", token).body()).contains(id).doesNotContain("01012345678", "202300012");
         assertThat(get("/api/v1/waitings/" + id, other).statusCode()).isEqualTo(403);
     }
 
@@ -94,7 +101,7 @@ class WaitingContractIntegrationTest {
         assertThat(recall.get("recallCount")).isEqualTo(1);
         jdbc.update("update waiting set auto_cancel_at=? where public_id=?", LocalDateTime.now().minusMinutes(1), id);
         assertThat(workflow.autoCancel(id)).isTrue();
-        assertThat(get("/api/v1/waitings/me", token).body()).contains("\"data\":[]");
+        assertThat(get("/api/v1/festivals/" + festivalId + "/waitings/me", token).body()).contains("\"data\":[]");
         assertThat(get("/api/v1/waitings/" + id, token).body()).contains("AUTO_CANCELED");
         assertThat(post(second, token, "{\"studentNumber\":\"202300012\",\"phoneNumber\":\"01012345678\",\"partySize\":1,\"privacyConsent\":true}").statusCode())
                 .isEqualTo(201);
@@ -138,18 +145,18 @@ class WaitingContractIntegrationTest {
                 .header("Cookie", cookie).header("X-XSRF-TOKEN", csrf)
                 .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
         assertThat(call.statusCode()).isEqualTo(200);
-        var list = get("/api/v1/notifications", token);
+        var list = get("/api/v1/festivals/" + festivalId + "/notifications", token);
         assertThat(list.body()).contains("WAITING_CALL");
         var matcher = Pattern.compile("\\\"notificationId\\\":([0-9]+)").matcher(list.body());
         assertThat(matcher.find()).isTrue();
         var read = client.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/notifications/" + matcher.group(1) + "/read"))
                 .header("X-Client-Token", token).method("PATCH", HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
         assertThat(read.statusCode()).isEqualTo(200);
-        var readAll = client.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/notifications/read-all"))
+        var readAll = client.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/festivals/" + festivalId + "/notifications/read-all"))
                 .header("X-Client-Token", token).header("Content-Type", "application/json")
                 .method("PATCH", HttpRequest.BodyPublishers.ofString("{}")) .build(), HttpResponse.BodyHandlers.ofString());
         assertThat(readAll.statusCode()).isEqualTo(200);
-        assertThat(get("/api/v1/notifications", token).body()).contains("\"unreadCount\":0");
+        assertThat(get("/api/v1/festivals/" + festivalId + "/notifications", token).body()).contains("\"unreadCount\":0");
     }
 
     @Test
@@ -160,10 +167,10 @@ class WaitingContractIntegrationTest {
                 .collect(java.util.stream.Collectors.joining("; "));
         String csrf = auth.headers().allValues("Set-Cookie").stream().map(s -> s.split(";", 2)[0])
                 .filter(s -> s.startsWith("XSRF-TOKEN=")).findFirst().orElseThrow().substring("XSRF-TOKEN=".length());
-        var notice = adminPost("/api/v1/admin/notices", cookie, csrf,
+        var notice = adminPost("/api/v1/admin/festivals/" + festivalId + "/notices", cookie, csrf,
                 "{\"title\":\"운영 안내\",\"content\":\"입장을 확인하세요\",\"category\":\"INFO\"}");
         assertThat(notice.statusCode()).isEqualTo(201);
-        assertThat(get("/api/v1/notices", UUID.randomUUID().toString()).body()).contains("운영 안내");
+        assertThat(get("/api/v1/festivals/" + festivalId + "/notices", UUID.randomUUID().toString()).body()).contains("운영 안내");
         var qr = adminPost("/api/v1/admin/booths/" + first + "/qr", cookie, csrf, "");
         assertThat(qr.statusCode()).isEqualTo(200);
         var matcher = Pattern.compile("\\\"boothCode\\\":\\\"([0-9a-f]{12})\\\"").matcher(qr.body());
@@ -174,10 +181,10 @@ class WaitingContractIntegrationTest {
         assertThat(png.statusCode()).isEqualTo(200);
         assertThat(png.headers().firstValue("Content-Type")).hasValueSatisfying(type -> assertThat(type).contains("image/png"));
         assertThat(png.body()).startsWith((byte) 0x89, (byte) 0x50, (byte) 0x4e, (byte) 0x47);
-        var stage = adminPost("/api/v1/admin/stages", cookie, csrf,
-                "{\"festivalId\":" + festivalId + ",\"name\":\"중앙무대\",\"displayOrder\":1}");
+        var stage = adminPost("/api/v1/admin/festivals/" + festivalId + "/stages", cookie, csrf,
+                "{\"name\":\"중앙무대\",\"displayOrder\":1}");
         assertThat(stage.statusCode()).isEqualTo(201);
-        assertThat(get("/api/v1/stages", UUID.randomUUID().toString()).body()).contains("중앙무대");
+        assertThat(get("/api/v1/festivals/" + festivalId + "/stages", UUID.randomUUID().toString()).body()).contains("중앙무대");
     }
 
     @Test
@@ -205,8 +212,8 @@ class WaitingContractIntegrationTest {
                 .collect(java.util.stream.Collectors.joining("; "));
         String csrf = auth.headers().allValues("Set-Cookie").stream().map(s -> s.split(";", 2)[0])
                 .filter(s -> s.startsWith("XSRF-TOKEN=")).findFirst().orElseThrow().substring("XSRF-TOKEN=".length());
-        var created = adminPost("/api/v1/admin/facilities", cookie, csrf,
-                "{\"festivalId\":" + festivalId + ",\"type\":\"RESTROOM\",\"name\":\"화장실\",\"place\":\"본관\",\"pin\":{\"xPercent\":25.5,\"yPercent\":70.0}}");
+        var created = adminPost("/api/v1/admin/festivals/" + festivalId + "/facilities", cookie, csrf,
+                "{\"type\":\"RESTROOM\",\"name\":\"화장실\",\"place\":\"본관\",\"pin\":{\"xPercent\":25.5,\"yPercent\":70.0}}");
         assertThat(created.statusCode()).isEqualTo(201);
         var matcher = Pattern.compile("\\\"facilityId\\\":([0-9]+)").matcher(created.body());
         assertThat(matcher.find()).isTrue();
@@ -215,8 +222,18 @@ class WaitingContractIntegrationTest {
         var cleared = adminPatch("/api/v1/admin/facilities/" + id, cookie, csrf, "{\"pin\":null}");
         assertThat(cleared.statusCode()).isEqualTo(200);
         assertThat(get("/api/v1/facilities/" + id, UUID.randomUUID().toString()).body()).contains("\"pin\":null");
-        var forced = adminPost("/api/v1/admin/accounts/" + admin.getId() + "/force-logout", cookie, csrf, "");
-        assertThat(forced.statusCode()).isEqualTo(204);
+        // 자기 계정은 관리 범위 밖입니다. 자기 역할을 올리거나 자기를 끄는 길을 열어 두지 않습니다.
+        assertThat(adminPost("/api/v1/admin/accounts/" + admin.getId() + "/force-logout", cookie, csrf, "")
+                .statusCode()).isEqualTo(403);
+        var other = accounts.saveAndFlush(AdminAccount.builder().loginId("other-" + UUID.randomUUID())
+                .passwordHash(encoder.encode("secret")).name("다른 총괄").role(AdminRole.SUPER_ADMIN).build());
+        var otherAuth = login(other.getLoginId());
+        String otherCookie = otherAuth.headers().allValues("Set-Cookie").stream().map(t -> t.split(";", 2)[0])
+                .collect(java.util.stream.Collectors.joining("; "));
+        String otherCsrf = otherAuth.headers().allValues("Set-Cookie").stream().map(t -> t.split(";", 2)[0])
+                .filter(t -> t.startsWith("XSRF-TOKEN=")).findFirst().orElseThrow().substring("XSRF-TOKEN=".length());
+        var forced = adminPost("/api/v1/admin/accounts/" + admin.getId() + "/force-logout", otherCookie, otherCsrf, "");
+        assertThat(forced.statusCode()).as(forced.body()).isEqualTo(204);
         assertThat(adminGet("/api/v1/admin/auth/me", cookie).statusCode()).isEqualTo(401);
     }
 
@@ -232,7 +249,7 @@ class WaitingContractIntegrationTest {
                 .collect(java.util.stream.Collectors.joining("; "));
         String csrf = auth.headers().allValues("Set-Cookie").stream().map(s -> s.split(";", 2)[0])
                 .filter(s -> s.startsWith("XSRF-TOKEN=")).findFirst().orElseThrow().substring("XSRF-TOKEN=".length());
-        var result = adminPost("/api/v1/admin/privacy/purge", cookie, csrf,
+        var result = adminPost("/api/v1/admin/festivals/" + festivalId + "/privacy/purge", cookie, csrf,
                 "{\"beforeAt\":\"" + java.time.OffsetDateTime.now().minusDays(2).withNano(0) + "\",\"confirmation\":\"DELETE_PERSONAL_DATA\"}");
         assertThat(result.statusCode()).isEqualTo(200);
         assertThat(jdbc.queryForObject("select student_number from waiting where public_id=?", String.class, id)).isEqualTo("000000000");

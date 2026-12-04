@@ -22,6 +22,8 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
+import com.example.kufim.festival.entity.Feature;
+import com.example.kufim.festival.service.FestivalAccess;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -32,6 +34,8 @@ public class AdminWaitingApiController {
     private final WaitingWorkflowService workflow;
     private final WaitingRepository waitings;
     private final BoothRepository booths;
+    private final com.example.kufim.festival.repository.FestivalRepository festivals;
+    private final FestivalAccess festivalAccess;
     private final AdminAccess access;
     private final AuditLogRepository audit;
     private final ObjectMapper json;
@@ -40,7 +44,7 @@ public class AdminWaitingApiController {
 
     @GetMapping("/booths/{boothId}/waiting-config")
     public ApiResponse<Map<String, Object>> config(@PathVariable long boothId) {
-        access.booth(boothId);
+        boothAccess(boothId);
         var b = booths.findByIdAndDeletedFalse(boothId).orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"B001","부스를 찾을 수 없습니다."));
         return ApiResponse.ok(Map.of("waitingEnabled", b.isWaitingEnabled(), "acceptingStatus", b.getAcceptingStatus(),
                 "estimateMinutesPerTeam", b.getEstimateMinutesPerTeam(), "autoCancelMinutes", 10));
@@ -49,7 +53,7 @@ public class AdminWaitingApiController {
     @PatchMapping("/booths/{boothId}/waiting-config")
     @Transactional
     public ApiResponse<Map<String, Object>> updateConfig(@PathVariable long boothId, @RequestBody JsonNode body) {
-        access.booth(boothId);
+        boothAccess(boothId);
         if (body.has("autoCancelMinutes") || body.has("waitingEnabled"))
             throw new ContractException(HttpStatus.BAD_REQUEST,"C001","이 설정은 변경할 수 없습니다.");
         ConfigPatch patch = json.treeToValue(body, ConfigPatch.class);
@@ -64,7 +68,7 @@ public class AdminWaitingApiController {
     @GetMapping("/booths/{boothId}/waitings")
     @Transactional(readOnly = true)
     public ApiResponse<Map<String, Object>> list(@PathVariable long boothId, @RequestParam(required = false) WaitingStatus status) {
-        access.booth(boothId);
+        boothAccess(boothId);
         var b = booths.findByIdAndDeletedFalse(boothId).orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"B001","부스를 찾을 수 없습니다."));
         var rows = waitings.findByBoothIdAndStatusInOrderByRegisteredAtAscIdAsc(boothId,
                 status == null ? List.of(WaitingStatus.values()) : List.of(status));
@@ -93,27 +97,27 @@ public class AdminWaitingApiController {
     @PostMapping("/waitings/{waitingId}/call")
     public ApiResponse<Map<String, Object>> call(@PathVariable String waitingId,
             @RequestHeader(value = "Idempotency-Key", required = false) String key) {
-        var w = workflow.find(waitingId); access.booth(w.getBooth().getId());
+        var w = workflow.find(waitingId); boothAccess(w.getBooth().getId());
         workflow.autoCancel(waitingId);
         return ApiResponse.ok(workflow.call(waitingId, access.current(), key));
     }
 
     @PostMapping("/waitings/{waitingId}/cancel")
     public ApiResponse<Map<String, Object>> cancel(@PathVariable String waitingId) {
-        var w = workflow.find(waitingId); access.booth(w.getBooth().getId());
+        var w = workflow.find(waitingId); boothAccess(w.getBooth().getId());
         return ApiResponse.ok(workflow.adminClose(waitingId, access.current(), WaitingStatus.CANCELED));
     }
 
     @PostMapping("/waitings/{waitingId}/enter")
     public ApiResponse<Map<String, Object>> enter(@PathVariable String waitingId) {
-        var w = workflow.find(waitingId); access.booth(w.getBooth().getId());
+        var w = workflow.find(waitingId); boothAccess(w.getBooth().getId());
         workflow.autoCancel(waitingId);
         return ApiResponse.ok(workflow.adminClose(waitingId, access.current(), WaitingStatus.ENTERED));
     }
 
     @PostMapping("/waitings/{waitingId}/no-show")
     public ApiResponse<Map<String, Object>> noShow(@PathVariable String waitingId) {
-        var w = workflow.find(waitingId); access.booth(w.getBooth().getId());
+        var w = workflow.find(waitingId); boothAccess(w.getBooth().getId());
         return ApiResponse.ok(workflow.adminClose(waitingId, access.current(), WaitingStatus.NO_SHOW));
     }
 
@@ -121,11 +125,25 @@ public class AdminWaitingApiController {
     @Transactional
     public ApiResponse<Map<String, Object>> contact(@PathVariable String waitingId) {
         var w = workflow.find(waitingId);
-        var actor = access.booth(w.getBooth().getId());
+        var actor = boothAccess(w.getBooth().getId());
         audit.save(AuditLog.builder().adminAccount(actor).action("WAITING_CONTACT_VIEW")
                 .targetType("WAITING").targetId(waitingId).occurredAt(ApiClock.now()).build());
         if (w.getPhoneNumber().equals("00000000000"))
             throw new ContractException(HttpStatus.CONFLICT, "W010", "파기된 연락처입니다.");
         return ApiResponse.ok(Map.of("waitingId", waitingId, "phoneNumber", w.getPhoneNumber()));
+    }
+
+    /**
+     * 담당 부스인지와 그 축제가 웨이팅을 쓰는지를 함께 확인합니다.
+     *
+     * <p>부스 담당자는 축제 단위 권한이 없으므로 {@code FestivalAccess.admin}을 쓸 수 없습니다.
+     * 부스 권한으로 통과시킨 뒤 축제의 기능 설정만 따로 봅니다.
+     */
+    private com.example.kufim.admin.entity.AdminAccount boothAccess(long boothId) {
+        var actor = access.booth(boothId);
+        booths.findFestivalId(boothId).flatMap(festivals::findById).ifPresent(festival -> {
+            if (!festival.has(Feature.WAITING)) throw Feature.WAITING.unavailable();
+        });
+        return actor;
     }
 }

@@ -7,7 +7,11 @@ import com.example.kufim.common.exception.ContractException;
 import com.example.kufim.common.util.ApiClock;
 import com.example.kufim.facility.entity.*;
 import com.example.kufim.facility.repository.FacilityRepository;
+import com.example.kufim.festival.entity.Feature;
+import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.festival.service.FestivalAccess;
+import com.example.kufim.festival.service.FestivalViews;
 import com.example.kufim.map.entity.*;
 import com.example.kufim.map.repository.MapFloorplanRepository;
 import com.example.kufim.map.repository.MapPinRepository;
@@ -17,6 +21,7 @@ import com.example.kufim.notification.repository.NotificationReadRepository;
 import com.example.kufim.notification.repository.NotificationRepository;
 import com.example.kufim.performance.entity.*;
 import com.example.kufim.performance.repository.PerformanceRepository;
+import com.example.kufim.school.repository.SchoolRepository;
 import com.example.kufim.stage.entity.Stage;
 import com.example.kufim.stage.controller.CongestionApiController;
 import com.example.kufim.stage.repository.StageRepository;
@@ -33,12 +38,25 @@ import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
+/**
+ * 방문자용 조회 API.
+ *
+ * <p>목록은 모두 <code>/festivals/{festivalId}/...</code> 아래에 있습니다. 축제가 하나뿐이라고
+ * 보고 "ID가 가장 큰 축제"를 쓰던 방식은 축제를 하나 더 만들면 모든 화면이 섞여 버립니다.
+ *
+ * <p>ID로 하나를 집어 오는 경로(<code>/booths/{id}</code> 등)는 그대로 둡니다. ID만으로 축제가
+ * 정해지므로 경로에 축제를 또 적을 필요가 없고, 이미 공유된 링크도 살아 있습니다. 대신 그 대상이
+ * 비공개 축제에 속하면 404로 돌려줍니다.
+ */
 @RestController
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
 public class PublicCatalogApiController {
+    private final SchoolRepository schools;
     private final FestivalRepository festivals;
+    private final FestivalAccess festivalAccess;
+    private final FestivalViews views;
     private final PerformanceRepository performances;
     private final BoothRepository booths;
     private final FacilityRepository facilities;
@@ -52,41 +70,54 @@ public class PublicCatalogApiController {
     private final WaitingRepository waitings;
     private final WaitingWorkflowService waitingWorkflow;
 
-    @GetMapping("/festival")
-    public ApiResponse<Map<String, Object>> festival() {
-        var f = festivals.findAll().stream().max(Comparator.comparingLong(x -> x.getId())).orElseThrow(() -> missing("축제"));
-        var today = LocalDate.now(java.time.ZoneId.of("Asia/Seoul"));
-        Map<String, Object> summary = new LinkedHashMap<>();
-        summary.put("operatingBoothCount", booths.findAllByDeletedFalseOrderByIdAsc().stream()
-                .filter(b -> b.getFestival().getId().equals(f.getId()) && b.getAcceptingStatus() != AcceptingStatus.CLOSED)
-                .filter(b -> !ApiClock.now().isBefore(f.getStartAt()) && !ApiClock.now().isAfter(f.getEndAt())).count());
-        summary.put("todayPerformanceCount", performances.findAllByDeletedFalseOrderByStartAtAsc().stream()
-                .filter(p -> p.getFestival().getId().equals(f.getId()) && p.getStartAt().toLocalDate().equals(today)).count());
-        summary.put("stageEntrySummary", stages.findAll().stream().filter(s -> s.getFestival().getId().equals(f.getId()))
-                .map(s -> Map.of("stageId", s.getId(), "entryStatus", s.getEntryStatus())).toList());
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("festivalId", f.getId()); data.put("name", f.getName());
-        // 프런트는 이 키가 있는지로 서버의 영어 지원 여부를 판단합니다. 값이 없어도 키는 반드시 내려보냅니다.
-        data.put("nameEn", f.getNameEn()); data.put("location", f.getLocation());
-        data.put("startAt", ApiClock.offset(f.getStartAt())); data.put("endAt", ApiClock.offset(f.getEndAt()));
-        data.put("status", f.getStatus()); data.put("serverTime", ApiClock.offset(ApiClock.now())); data.put("summary", summary);
-        return ApiResponse.ok(data);
+    // ------------------------------------------------------------ 학교와 축제
+
+    @GetMapping("/festivals")
+    public ApiResponse<List<Map<String, Object>>> festivals() {
+        return ApiResponse.ok(festivals.findByIsPublicTrueOrderByStartAtDesc().stream().map(views::summary).toList());
     }
 
-    @GetMapping("/performances")
-    public ApiResponse<List<Map<String, Object>>> performances(@RequestParam(required = false) LocalDate date,
+    @GetMapping("/schools/{schoolSlug}")
+    public ApiResponse<Map<String, Object>> school(@PathVariable String schoolSlug) {
+        return ApiResponse.ok(views.school(schools.findBySlug(schoolSlug).orElseThrow(() -> missing("학교"))));
+    }
+
+    @GetMapping("/schools/{schoolSlug}/festivals")
+    public ApiResponse<List<Map<String, Object>>> schoolFestivals(@PathVariable String schoolSlug) {
+        var school = schools.findBySlug(schoolSlug).orElseThrow(() -> missing("학교"));
+        return ApiResponse.ok(festivals.findBySchoolIdAndIsPublicTrueOrderByStartAtDesc(school.getId())
+                .stream().map(views::summary).toList());
+    }
+
+    @GetMapping("/schools/{schoolSlug}/festivals/{festivalSlug}")
+    public ApiResponse<Map<String, Object>> festivalBySlug(@PathVariable String schoolSlug, @PathVariable String festivalSlug) {
+        var school = schools.findBySlug(schoolSlug).orElseThrow(FestivalAccess::notFound);
+        var festival = festivals.findBySchoolIdAndSlug(school.getId(), festivalSlug).orElseThrow(FestivalAccess::notFound);
+        // 비공개 축제는 권한이 있는 관리자에게만 보입니다. 권한이 없으면 403이 아니라 404입니다.
+        if (!festival.isPublic() && !festivalAccess.visitorVisible(festival.getId())) throw FestivalAccess.notFound();
+        return ApiResponse.ok(views.detail(festival));
+    }
+
+    // ------------------------------------------------------------ 축제 콘텐츠 목록
+
+    @GetMapping("/festivals/{festivalId}/performances")
+    public ApiResponse<List<Map<String, Object>>> performances(@PathVariable long festivalId,
+            @RequestParam(required = false) LocalDate date,
             @RequestParam(required = false) Long stageId, @RequestParam(required = false) PerformanceType type) {
-        return ApiResponse.ok(performances.findAllByDeletedFalseOrderByStartAtAsc().stream()
+        festivalAccess.visitor(festivalId);
+        return ApiResponse.ok(performances.findAllByFestivalIdAndDeletedFalseOrderByStartAtAsc(festivalId).stream()
                 .filter(p -> date == null || p.getStartAt().toLocalDate().equals(date))
                 .filter(p -> stageId == null || p.getStage().getId().equals(stageId))
                 .filter(p -> type == null || p.getType() == type).map(p -> performanceView(p, false)).toList());
     }
 
-    @GetMapping("/performances/now")
-    public ApiResponse<Map<String, Object>> now(@RequestParam(required = false) Long stageId) {
+    @GetMapping("/festivals/{festivalId}/performances/now")
+    public ApiResponse<Map<String, Object>> now(@PathVariable long festivalId, @RequestParam(required = false) Long stageId) {
+        festivalAccess.visitor(festivalId);
         LocalDateTime now = ApiClock.now();
-        var all = performances.findAllByDeletedFalseOrderByStartAtAsc();
-        var stageRows = stages.findAll().stream().filter(s -> stageId == null || s.getId().equals(stageId)).map(s -> {
+        var all = performances.findAllByFestivalIdAndDeletedFalseOrderByStartAtAsc(festivalId);
+        var stageRows = stages.findAllByFestivalIdOrderByDisplayOrderAscIdAsc(festivalId).stream()
+                .filter(s -> stageId == null || s.getId().equals(stageId)).map(s -> {
             var forStage = all.stream().filter(p -> p.getStage().getId().equals(s.getId())).toList();
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("stageId", s.getId());
@@ -99,25 +130,23 @@ public class PublicCatalogApiController {
         return ApiResponse.ok(Map.of("serverTime", ApiClock.offset(now), "stages", stageRows));
     }
 
-    @GetMapping("/performances/{id}")
-    public ApiResponse<Map<String, Object>> performance(@PathVariable long id) {
-        return ApiResponse.ok(performanceView(performances.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("공연")), true));
-    }
-
-    @GetMapping("/booths")
-    public ApiResponse<List<Map<String, Object>>> booths(@RequestParam(required = false) BoothPeriod period,
+    @GetMapping("/festivals/{festivalId}/booths")
+    public ApiResponse<List<Map<String, Object>>> booths(@PathVariable long festivalId,
+            @RequestParam(required = false) BoothPeriod period,
             @RequestParam(required = false) OrganizerType organizerType, @RequestParam(defaultValue = "false") boolean waitingOnly,
             @RequestParam(required = false) String sort, @RequestParam(required = false) Integer limit) {
+        var festival = festivalAccess.visitor(festivalId);
         if (limit != null && (limit < 1 || limit > 100)) throw invalid();
-        var source = booths.findAllByDeletedFalseOrderByIdAsc().stream()
+        boolean waitingUsed = festival.has(Feature.WAITING);
+        var source = booths.findAllByFestivalIdAndDeletedFalseOrderByIdAsc(festivalId).stream()
                 .filter(b -> period == null || b.getPeriod() == period)
                 .filter(b -> organizerType == null || b.getOrganizerType() == organizerType)
-                .filter(b -> !waitingOnly || b.isWaitingEnabled())
+                .filter(b -> !waitingOnly || waitingUsed && b.isWaitingEnabled())
                 .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
         // 부스별 대기 수와 핀을 한 번씩만 읽습니다(부스마다 조회하지 않음).
         Map<Long, Long> counts = new HashMap<>();
         for (Object[] row : waitings.countWaitingByBooth()) counts.put((Long) row[0], (Long) row[1]);
-        var pinMap = pinsOf(MapTargetType.BOOTH);
+        var pinMap = pinsOf(festivalId, MapTargetType.BOOTH);
         if (sort != null) {
             if (!sort.equals("popular")) throw invalid();
             source.removeIf(b -> b.getAcceptingStatus() == AcceptingStatus.CLOSED);
@@ -125,48 +154,31 @@ public class PublicCatalogApiController {
                     .reversed().thenComparingLong(Booth::getId));
         }
         return ApiResponse.ok(source.stream().limit(limit == null ? Long.MAX_VALUE : limit)
-                .map(b -> boothView(b, counts.getOrDefault(b.getId(), 0L), pinMap.get(b.getId()))).toList());
+                .map(b -> boothView(b, counts.getOrDefault(b.getId(), 0L), pinMap.get(b.getId()), waitingUsed)).toList());
     }
 
-    @GetMapping("/booths/{id}")
-    public ApiResponse<Map<String, Object>> booth(@PathVariable long id) {
-        var b = booths.findByIdAndDeletedFalse(id).orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"B001","부스를 찾을 수 없습니다."));
-        var result = boothView(b); result.put("description", b.getDescription());
-        result.put("descriptionEn", b.getDescriptionEn());
-        return ApiResponse.ok(result);
-    }
-
-    @GetMapping("/booths/code/{code}")
-    public ApiResponse<Map<String, Object>> boothCode(@PathVariable String code,
-            @RequestHeader(value = "X-Client-Token", required = false) String token) {
-        var b = booths.findByBoothCodeAndDeletedFalse(code).orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"B002","유효하지 않은 QR 코드입니다."));
-        var result = boothView(b);
-        result.put("myActiveWaitingId", waitingWorkflow.status(b.getId(), token).get("myActiveWaitingId"));
-        return ApiResponse.ok(result);
-    }
-
-    @GetMapping("/facilities")
-    public ApiResponse<List<Map<String, Object>>> facilities(@RequestParam(required = false) FacilityType type) {
-        var pinMap = pinsOf(MapTargetType.FACILITY);
-        return ApiResponse.ok(facilities.findAllByDeletedFalseOrderByIdAsc().stream()
+    @GetMapping("/festivals/{festivalId}/facilities")
+    public ApiResponse<List<Map<String, Object>>> facilities(@PathVariable long festivalId,
+            @RequestParam(required = false) FacilityType type) {
+        festivalAccess.visitor(festivalId);
+        var pinMap = pinsOf(festivalId, MapTargetType.FACILITY);
+        return ApiResponse.ok(facilities.findAllByFestivalIdAndDeletedFalseOrderByIdAsc(festivalId).stream()
                 .filter(f -> type == null || f.getType() == type).map(f -> facilityView(f, pinMap.get(f.getId()))).toList());
     }
 
-    @GetMapping("/facilities/{id}")
-    public ApiResponse<Map<String, Object>> facility(@PathVariable long id) {
-        var f = facilities.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("시설"));
-        return ApiResponse.ok(facilityView(f, pins.findByTargetTypeAndTargetId(MapTargetType.FACILITY, f.getId()).orElse(null)));
-    }
-
-    @GetMapping("/stages")
-    public ApiResponse<List<Map<String, Object>>> stages() {
-        // 활성 구역과 최신 혼잡도를 한 번에 읽고, 클라이언트의 15분 만료 판정용 서버 시각을 함께 줍니다(STG-007).
-        var zonesByStage = stageZones.findActiveWithLatest().stream()
-                .collect(java.util.stream.Collectors.groupingBy(z -> z.getStage().getId(), LinkedHashMap::new,
-                        java.util.stream.Collectors.mapping(z -> CongestionApiController.zoneView(z, false),
-                                java.util.stream.Collectors.toList())));
+    @GetMapping("/festivals/{festivalId}/stages")
+    public ApiResponse<List<Map<String, Object>>> stages(@PathVariable long festivalId) {
+        var festival = festivalAccess.visitor(festivalId);
+        // 혼잡도를 쓰지 않는 축제는 구역을 비워 보냅니다. 화면은 무대만 보여 주면 됩니다.
+        var zonesByStage = festival.has(Feature.CONGESTION)
+                ? stageZones.findActiveWithLatest().stream()
+                        .filter(z -> z.getStage().getFestival().getId().equals(festivalId))
+                        .collect(java.util.stream.Collectors.groupingBy(z -> z.getStage().getId(), LinkedHashMap::new,
+                                java.util.stream.Collectors.mapping(z -> CongestionApiController.zoneView(z, false),
+                                        java.util.stream.Collectors.toList())))
+                : Map.<Long, List<Map<String, Object>>>of();
         var serverTime = ApiClock.offset(ApiClock.now());
-        return ApiResponse.ok(stages.findAll().stream().sorted(Comparator.comparingInt(Stage::getDisplayOrder)).map(s -> {
+        return ApiResponse.ok(stages.findAllByFestivalIdOrderByDisplayOrderAscIdAsc(festivalId).stream().map(s -> {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("stageId", s.getId()); row.put("name", s.getName()); row.put("nameEn", s.getNameEn());
             row.put("entryStatus", s.getEntryStatus());
@@ -176,9 +188,10 @@ public class PublicCatalogApiController {
         }).toList());
     }
 
-    @GetMapping("/map")
-    public ApiResponse<Map<String, Object>> map() {
-        var f = floorplans.findAll().stream().max(Comparator.comparingLong(MapFloorplan::getId))
+    @GetMapping("/festivals/{festivalId}/map")
+    public ApiResponse<Map<String, Object>> map(@PathVariable long festivalId) {
+        festivalAccess.visitor(festivalId);
+        var f = floorplans.findTopByFestivalIdOrderByIdDesc(festivalId)
                 .orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"M003","등록된 도면이 없습니다."));
         Map<String, Object> floorplan = new LinkedHashMap<>();
         floorplan.put("imageUrl", f.getImageUrl());
@@ -188,18 +201,23 @@ public class PublicCatalogApiController {
         return ApiResponse.ok(Map.of("floorplan", floorplan));
     }
 
-    @GetMapping("/map/pins")
-    public ApiResponse<List<Map<String, Object>>> pins(@RequestParam(required = false) MapTargetType targetType,
+    @GetMapping("/festivals/{festivalId}/map/pins")
+    public ApiResponse<List<Map<String, Object>>> pins(@PathVariable long festivalId,
+            @RequestParam(required = false) MapTargetType targetType,
             @RequestParam(required = false) BoothPeriod period, @RequestParam(required = false) OrganizerType organizerType,
             @RequestParam(required = false) FacilityType facilityType) {
+        festivalAccess.visitor(festivalId);
         var result = new ArrayList<Map<String, Object>>();
-        var latestFloorplan = floorplans.findAll().stream().map(MapFloorplan::getId).max(Long::compareTo).orElse(null);
+        var floorplan = floorplans.findTopByFestivalIdOrderByIdDesc(festivalId);
+        if (floorplan.isEmpty()) return ApiResponse.ok(result);
         // 핀마다 대상을 조회하지 않도록 부스·시설·무대를 한 번씩 읽어 둡니다.
-        var boothById = booths.findAllByDeletedFalseOrderByIdAsc().stream().collect(java.util.stream.Collectors.toMap(Booth::getId, b -> b));
-        var facilityById = facilities.findAllByDeletedFalseOrderByIdAsc().stream().collect(java.util.stream.Collectors.toMap(Facility::getId, f -> f));
-        var stageById = stages.findAll().stream().collect(java.util.stream.Collectors.toMap(Stage::getId, s -> s));
-        for (var pin : pins.findAll()) {
-            if (latestFloorplan == null || !pin.getFloorplan().getId().equals(latestFloorplan)) continue;
+        var boothById = booths.findAllByFestivalIdAndDeletedFalseOrderByIdAsc(festivalId).stream()
+                .collect(java.util.stream.Collectors.toMap(Booth::getId, b -> b));
+        var facilityById = facilities.findAllByFestivalIdAndDeletedFalseOrderByIdAsc(festivalId).stream()
+                .collect(java.util.stream.Collectors.toMap(Facility::getId, f -> f));
+        var stageById = stages.findAllByFestivalIdOrderByDisplayOrderAscIdAsc(festivalId).stream()
+                .collect(java.util.stream.Collectors.toMap(Stage::getId, s -> s));
+        for (var pin : pins.findAllByFloorplanId(floorplan.get().getId())) {
             if (targetType != null && pin.getTargetType() != targetType) continue;
             if (pin.getTargetType() == MapTargetType.BOOTH) {
                 var b = boothById.get(pin.getTargetId());
@@ -217,16 +235,60 @@ public class PublicCatalogApiController {
         return ApiResponse.ok(result);
     }
 
-    @GetMapping("/notices")
-    public ApiResponse<List<Map<String, Object>>> notices(@RequestParam(required = false) NoticeCategory category,
+    @GetMapping("/festivals/{festivalId}/notices")
+    public ApiResponse<List<Map<String, Object>>> notices(@PathVariable long festivalId,
+            @RequestParam(required = false) NoticeCategory category,
             @RequestParam(defaultValue = "false") boolean urgentOnly,
             @RequestHeader(value = "X-Client-Token", required = false) String rawToken) {
+        festivalAccess.visitor(festivalId);
         String token = rawToken == null ? null : ClientToken.require(rawToken);
-        var list = notices.findAllByDeletedFalseAndPublishedAtLessThanEqualOrderByPublishedAtDesc(ApiClock.now()).stream()
+        var list = notices.findAllByFestivalIdAndDeletedFalseAndPublishedAtLessThanEqualOrderByPublishedAtDesc(
+                        festivalId, ApiClock.now()).stream()
                 .filter(n -> category == null || n.getCategory() == category)
                 .filter(n -> !urgentOnly || n.getCategory() == NoticeCategory.URGENT).toList();
         var unread = unreadOf(list, token);
         return ApiResponse.ok(list.stream().map(n -> noticeView(n, unread)).toList());
+    }
+
+    // ------------------------------------------------------------ ID로 하나 조회
+
+    @GetMapping("/performances/{id}")
+    public ApiResponse<Map<String, Object>> performance(@PathVariable long id) {
+        var p = performances.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("공연"));
+        requireVisible(p.getFestival());
+        return ApiResponse.ok(performanceView(p, true));
+    }
+
+    @GetMapping("/booths/{id}")
+    public ApiResponse<Map<String, Object>> booth(@PathVariable long id) {
+        var b = booths.findByIdAndDeletedFalse(id).orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"B001","부스를 찾을 수 없습니다."));
+        var festival = requireVisible(b.getFestival());
+        var result = boothView(b, festival.has(Feature.WAITING));
+        result.put("description", b.getDescription());
+        result.put("descriptionEn", b.getDescriptionEn());
+        return ApiResponse.ok(result);
+    }
+
+    @GetMapping("/booths/code/{code}")
+    public ApiResponse<Map<String, Object>> boothCode(@PathVariable String code,
+            @RequestHeader(value = "X-Client-Token", required = false) String token) {
+        var b = booths.findByBoothCodeAndDeletedFalse(code).orElseThrow(() -> new ContractException(HttpStatus.NOT_FOUND,"B002","유효하지 않은 QR 코드입니다."));
+        var festival = requireVisible(b.getFestival());
+        var result = boothView(b, festival.has(Feature.WAITING));
+        // 인쇄된 QR에는 축제 구간이 없습니다. 프런트가 어느 축제의 화면으로 가야 할지 알려 줍니다.
+        result.put("festivalId", festival.getId());
+        result.put("schoolSlug", festival.getSchool().getSlug());
+        result.put("festivalSlug", festival.getSlug());
+        result.put("myActiveWaitingId", festival.has(Feature.WAITING)
+                ? waitingWorkflow.status(b.getId(), token).get("myActiveWaitingId") : null);
+        return ApiResponse.ok(result);
+    }
+
+    @GetMapping("/facilities/{id}")
+    public ApiResponse<Map<String, Object>> facility(@PathVariable long id) {
+        var f = facilities.findByIdAndDeletedFalse(id).orElseThrow(() -> missing("시설"));
+        requireVisible(f.getFestival());
+        return ApiResponse.ok(facilityView(f, pins.findByTargetTypeAndTargetId(MapTargetType.FACILITY, f.getId()).orElse(null)));
     }
 
     @GetMapping("/notices/{id}")
@@ -234,7 +296,16 @@ public class PublicCatalogApiController {
             @RequestHeader(value = "X-Client-Token", required = false) String rawToken) {
         String token = rawToken == null ? null : ClientToken.require(rawToken);
         var n = notices.findByIdAndDeletedFalseAndPublishedAtLessThanEqual(id, ApiClock.now()).orElseThrow(() -> missing("공지"));
+        requireVisible(n.getFestival());
         return ApiResponse.ok(noticeView(n, unreadOf(List.of(n), token)));
+    }
+
+    // ------------------------------------------------------------ 내부
+
+    /** 비공개 축제의 콘텐츠는 방문자에게 없는 것과 같습니다. */
+    private Festival requireVisible(Festival festival) {
+        if (!festival.isPublic() && !festivalAccess.visitorVisible(festival.getId())) throw FestivalAccess.notFound();
+        return festival;
     }
 
     private Map<String, Object> performanceView(Performance p, boolean detail) {
@@ -252,20 +323,21 @@ public class PublicCatalogApiController {
         }
         return result;
     }
-    private Map<String, Object> boothView(Booth b) {
+    private Map<String, Object> boothView(Booth b, boolean waitingUsed) {
         return boothView(b, waitings.countByBoothIdAndStatus(b.getId(), WaitingStatus.WAITING),
-                pins.findByTargetTypeAndTargetId(MapTargetType.BOOTH, b.getId()).orElse(null));
+                pins.findByTargetTypeAndTargetId(MapTargetType.BOOTH, b.getId()).orElse(null), waitingUsed);
     }
-    /** 목록 화면에서 대기 팀 수·예상 시간을 함께 보여 주도록 포함합니다(웨이팅을 쓰지 않는 부스는 null). */
-    private Map<String, Object> boothView(Booth b, long waitingCount, MapPin pin) {
+    /** 목록 화면에서 대기 팀 수·예상 시간을 함께 보여 주도록 포함합니다(웨이팅을 쓰지 않으면 null). */
+    private Map<String, Object> boothView(Booth b, long waitingCount, MapPin pin, boolean waitingUsed) {
+        boolean waiting = waitingUsed && b.isWaitingEnabled();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("boothId", b.getId()); result.put("name", b.getName()); result.put("nameEn", b.getNameEn());
         result.put("organizerType", b.getOrganizerType()); result.put("period", b.getPeriod());
         result.put("place", b.getPlace()); result.put("placeEn", b.getPlaceEn());
         result.put("operatingHours", b.getOperatingHours());
-        result.put("waitingEnabled", b.isWaitingEnabled()); result.put("waitingStatus", b.isWaitingEnabled() ? b.getAcceptingStatus().name() : "DISABLED");
-        result.put("waitingTeamCount", b.isWaitingEnabled() ? waitingCount : null);
-        result.put("estimatedWaitMinutes", b.isWaitingEnabled() ? waitingCount * b.getEstimateMinutesPerTeam() : null);
+        result.put("waitingEnabled", waiting); result.put("waitingStatus", waiting ? b.getAcceptingStatus().name() : "DISABLED");
+        result.put("waitingTeamCount", waiting ? waitingCount : null);
+        result.put("estimatedWaitMinutes", waiting ? waitingCount * b.getEstimateMinutesPerTeam() : null);
         result.put("pin", pinPosition(pin));
         return result;
     }
@@ -282,9 +354,12 @@ public class PublicCatalogApiController {
     private Map<String, Object> pinPosition(MapPin p) {
         return p == null ? null : Map.of("xPercent", p.getXPercent(), "yPercent", p.getYPercent());
     }
-    private Map<Long, MapPin> pinsOf(MapTargetType type) {
+    private Map<Long, MapPin> pinsOf(long festivalId, MapTargetType type) {
         Map<Long, MapPin> result = new HashMap<>();
-        for (var p : pins.findAll()) if (p.getTargetType() == type) result.put(p.getTargetId(), p);
+        var floorplan = floorplans.findTopByFestivalIdOrderByIdDesc(festivalId);
+        if (floorplan.isEmpty()) return result;
+        for (var p : pins.findAllByFloorplanId(floorplan.get().getId()))
+            if (p.getTargetType() == type) result.put(p.getTargetId(), p);
         return result;
     }
     /** 공지별 읽음 여부를 두 번의 조회로 구합니다. 토큰이 없으면 null. */

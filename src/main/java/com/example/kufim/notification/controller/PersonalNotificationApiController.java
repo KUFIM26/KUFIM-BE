@@ -3,6 +3,7 @@ package com.example.kufim.notification.controller;
 import com.example.kufim.common.dto.ApiResponse;
 import com.example.kufim.common.exception.ContractException;
 import com.example.kufim.common.util.ApiClock;
+import com.example.kufim.festival.service.FestivalAccess;
 import com.example.kufim.notification.entity.Notification;
 import com.example.kufim.notification.entity.NotificationRead;
 import com.example.kufim.notification.entity.NotificationType;
@@ -21,25 +22,28 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
-@RequestMapping("/api/v1/notifications")
+@RequestMapping("/api/v1")
 @RequiredArgsConstructor
 public class PersonalNotificationApiController {
     private final NotificationRepository notifications;
     private final NotificationReadRepository reads;
+    private final FestivalAccess festivalAccess;
 
-    @GetMapping
+    @GetMapping("/festivals/{festivalId}/notifications")
     @Transactional(readOnly = true)
-    public ApiResponse<Map<String, Object>> list(@RequestHeader(value = "X-Client-Token", required = false) String rawToken,
+    public ApiResponse<Map<String, Object>> list(@PathVariable long festivalId,
+            @RequestHeader(value = "X-Client-Token", required = false) String rawToken,
             @RequestParam(defaultValue = "0") @Min(0) int page, @RequestParam(defaultValue = "20") @Min(1) @Max(100) int size) {
+        festivalAccess.visitor(festivalId);
         String token = ClientToken.require(rawToken);
-        var result = notifications.visible(token, ApiClock.now(), PageRequest.of(page, size));
+        var result = notifications.visible(festivalId, token, ApiClock.now(), PageRequest.of(page, size));
         var content = result.getContent().stream().map(n -> view(n, token)).toList();
         return ApiResponse.ok(Map.of("content", content, "page", page, "size", size,
                 "totalElements", result.getTotalElements(), "totalPages", result.getTotalPages(),
-                "unreadCount", notifications.unreadCount(token, ApiClock.now())));
+                "unreadCount", notifications.unreadCount(festivalId, token, ApiClock.now())));
     }
 
-    @PatchMapping("/{notificationId}/read")
+    @PatchMapping("/notifications/{notificationId}/read")
     @Transactional
     public ApiResponse<Map<String, Object>> read(@PathVariable long notificationId,
             @RequestHeader(value = "X-Client-Token", required = false) String rawToken) {
@@ -56,22 +60,26 @@ public class PersonalNotificationApiController {
 
     public record ReadAllRequest(Long throughNotificationId) {}
 
-    @PatchMapping("/read-all")
+    @PatchMapping("/festivals/{festivalId}/notifications/read-all")
     @Transactional
-    public ApiResponse<Map<String, Object>> readAll(@RequestHeader(value = "X-Client-Token", required = false) String rawToken,
+    public ApiResponse<Map<String, Object>> readAll(@PathVariable long festivalId,
+            @RequestHeader(value = "X-Client-Token", required = false) String rawToken,
             @RequestBody(required = false) ReadAllRequest body) {
+        festivalAccess.visitor(festivalId);
         String token = ClientToken.require(rawToken);
         long through = body != null && body.throughNotificationId() != null ? body.throughNotificationId() :
-                notifications.visible(token, ApiClock.now(), PageRequest.of(0, 1)).stream().findFirst().map(Notification::getId).orElse(0L);
+                notifications.visible(festivalId, token, ApiClock.now(), PageRequest.of(0, 1)).stream().findFirst()
+                        .map(Notification::getId).orElse(0L);
         int count = 0;
-        for (var n : notifications.visibleThrough(token, ApiClock.now(), through)) {
+        for (var n : notifications.visibleThrough(festivalId, token, ApiClock.now(), through)) {
             var locked = notifications.lockById(n.getId()).orElseThrow();
             if (reads.findByNotificationIdAndClientToken(locked.getId(), token).isEmpty()) {
                 reads.save(NotificationRead.builder().notification(locked).clientToken(token).readAt(ApiClock.now()).build());
                 count++;
             }
         }
-        return ApiResponse.ok(Map.of("readCount", count, "unreadCount", notifications.unreadCount(token, ApiClock.now())));
+        return ApiResponse.ok(Map.of("readCount", count,
+                "unreadCount", notifications.unreadCount(festivalId, token, ApiClock.now())));
     }
 
     private Map<String, Object> view(Notification n, String token) {

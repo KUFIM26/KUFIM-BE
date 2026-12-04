@@ -12,4 +12,6 @@ public interface PerformanceRepository extends JpaRepository<Performance, Long> 
 
     Optional<Performance> findByIdAndDeletedFalse(Long id);
     java.util.List<Performance> findAllByDeletedFalseOrderByStartAtAsc();
+    java.util.List<Performance> findAllByFestivalIdAndDeletedFalseOrderByStartAtAsc(Long festivalId);
+    boolean existsByStageIdAndDeletedFalse(Long stageId);
 }

@@ -5,6 +5,8 @@ import com.example.kufim.admin.entity.AdminRole;
 import com.example.kufim.admin.repository.AdminAccountRepository;
 import com.example.kufim.festival.entity.Festival;
 import com.example.kufim.festival.repository.FestivalRepository;
+import com.example.kufim.school.entity.School;
+import com.example.kufim.school.repository.SchoolRepository;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -41,6 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class EnglishTextIntegrationTest {
     @LocalServerPort int port;
     @Autowired FestivalRepository festivals;
+    @Autowired SchoolRepository schools;
     @Autowired AdminAccountRepository accounts;
     @Autowired PasswordEncoder encoder;
     @Autowired ObjectMapper json;
@@ -59,26 +62,32 @@ class EnglishTextIntegrationTest {
         accounts.saveAndFlush(AdminAccount.builder().loginId("english-booth")
                 .passwordHash(encoder.encode("booth-password-1"))
                 .name("부스 운영자").role(AdminRole.BOOTH_ADMIN).build());
-        festivalId = festivals.saveAndFlush(Festival.builder().name("영어 테스트 축제")
+        var school = schools.saveAndFlush(School.builder().slug("english-univ")
+                .name("영어 테스트 대학교").nameEn("English Test University").build());
+        festivalId = festivals.saveAndFlush(Festival.builder().school(school).slug("f-english")
+                .name("영어 테스트 축제").isPublic(true)
                 .startAt(LocalDateTime.of(2026, 10, 28, 9, 0))
                 .endAt(LocalDateTime.of(2026, 10, 30, 23, 59)).build()).getId();
     }
 
     @Test
     void festivalAlwaysCarriesTheEnglishNameKey() throws Exception {
-        var festival = data(get("/api/v1/festival"), 200);
+        var festival = data(get("/api/v1/schools/english-univ/festivals/f-english"), 200);
         // 값이 없어도 키는 있어야 합니다. 이 키가 프런트의 영어 지원 판별 기준입니다.
         assertThat(festival.has("nameEn")).isTrue();
+        assertThat(festival.has("sloganEn")).isTrue();
+        // 학교 이름도 영어 칸을 가집니다. 축제를 고르는 화면이 영어로 뜨기 때문입니다.
+        assertThat(festival.path("school").path("nameEn").asString()).isEqualTo("English Test University");
     }
 
     @Test
     void boothKeepsEnglishThroughRegisterAndVisitorView() throws Exception {
         var admin = login("english-super", "super-password-1");
-        var created = data(send("POST", "/api/v1/admin/booths", """
-                {"festivalId":%d,"name":"총학생회 주점","nameEn":"Student Council Pub",
+        var created = data(send("POST", "/api/v1/admin/festivals/" + festivalId + "/booths", """
+                {"name":"총학생회 주점","nameEn":"Student Council Pub",
                  "organizerType":"STUDENT_COUNCIL","period":"DAY","place":"청심대 앞","placeEn":"In front of Cheongsimdae",
                  "description":"닭꼬치와 맥주를 팝니다.","descriptionEn":"We sell chicken skewers and beer."}
-                """.formatted(festivalId), admin), 201);
+                """, admin), 201);
         long boothId = created.path("boothId").asLong();
         assertThat(created.path("nameEn").asString()).isEqualTo("Student Council Pub");
 
@@ -93,10 +102,10 @@ class EnglishTextIntegrationTest {
     @Test
     void omittedEnglishIsKeptAndEmptyStringClearsIt() throws Exception {
         var admin = login("english-super", "super-password-1");
-        long boothId = data(send("POST", "/api/v1/admin/booths", """
-                {"festivalId":%d,"name":"사진관","nameEn":"Photo Studio","organizerType":"CLUB",
+        long boothId = data(send("POST", "/api/v1/admin/festivals/" + festivalId + "/booths", """
+                {"name":"사진관","nameEn":"Photo Studio","organizerType":"CLUB",
                  "period":"DAY","place":"학생회관","placeEn":"Student Union"}
-                """.formatted(festivalId), admin), 201).path("boothId").asLong();
+                """, admin), 201).path("boothId").asLong();
 
         // 영어를 보내지 않으면 기존 값을 유지합니다.
         var kept = data(send("PATCH", "/api/v1/admin/booths/" + boothId, "{\"name\":\"사진관 2호\"}", admin), 200);
@@ -113,30 +122,30 @@ class EnglishTextIntegrationTest {
     void englishLongerThanTheColumnIsRejected() throws Exception {
         var admin = login("english-super", "super-password-1");
         String tooLong = "a".repeat(41);
-        assertThat(error(send("POST", "/api/v1/admin/booths", """
-                {"festivalId":%d,"name":"긴 이름","nameEn":"%s","organizerType":"CLUB","period":"DAY","place":"어딘가"}
-                """.formatted(festivalId, tooLong), admin), 400)).isEqualTo("C001");
+        assertThat(error(send("POST", "/api/v1/admin/festivals/" + festivalId + "/booths", """
+                {"name":"긴 이름","nameEn":"%s","organizerType":"CLUB","period":"DAY","place":"어딘가"}
+                """.formatted(tooLong), admin), 400)).isEqualTo("C001");
     }
 
     @Test
     void noticeAndStageCarryEnglishToVisitors() throws Exception {
         var admin = login("english-super", "super-password-1");
-        data(send("POST", "/api/v1/admin/stages", """
-                {"festivalId":%d,"name":"노천극장","nameEn":"Open-air Theater"}
-                """.formatted(festivalId), admin), 201);
-        data(send("POST", "/api/v1/admin/notices", """
+        data(send("POST", "/api/v1/admin/festivals/" + festivalId + "/stages", """
+                {"name":"노천극장","nameEn":"Open-air Theater"}
+                """, admin), 201);
+        data(send("POST", "/api/v1/admin/festivals/" + festivalId + "/notices", """
                 {"title":"우천 시 안내","titleEn":"In case of rain","content":"공연이 미뤄집니다.",
                  "contentEn":"Performances will be delayed.","category":"INFO"}
                 """, admin), 201);
 
-        var stages = data(get("/api/v1/stages"), 200);
+        var stages = data(get("/api/v1/festivals/" + festivalId + "/stages"), 200);
         assertThat(stages.isArray()).isTrue();
         boolean found = false;
         for (JsonNode s : stages) if ("Open-air Theater".equals(s.path("nameEn").asString())) found = true;
         assertThat(found).as("무대 목록에 영어 이름이 나와야 합니다").isTrue();
 
         // 다른 테스트가 만든 공지가 섞이므로 제목으로 찾습니다.
-        var notices = data(get("/api/v1/notices"), 200);
+        var notices = data(get("/api/v1/festivals/" + festivalId + "/notices"), 200);
         JsonNode mine = null;
         for (JsonNode n : notices) if ("우천 시 안내".equals(n.path("title").asString())) mine = n;
         assertThat(mine).as("방금 등록한 공지가 목록에 있어야 합니다").isNotNull();
@@ -152,10 +161,10 @@ class EnglishTextIntegrationTest {
                 "{\"texts\":[\"총학생회 주점\"],\"target\":\"EN\"}", admin), 503)).isEqualTo("T001");
 
         // 번역이 안 되더라도 영어를 직접 넣은 등록은 그대로 돼야 합니다.
-        var created = data(send("POST", "/api/v1/admin/booths", """
-                {"festivalId":%d,"name":"떡볶이집","nameEn":"Tteokbokki Stand","organizerType":"CLUB",
+        var created = data(send("POST", "/api/v1/admin/festivals/" + festivalId + "/booths", """
+                {"name":"떡볶이집","nameEn":"Tteokbokki Stand","organizerType":"CLUB",
                  "period":"NIGHT","place":"운동장"}
-                """.formatted(festivalId), admin), 201);
+                """, admin), 201);
         assertThat(created.path("nameEn").asString()).isEqualTo("Tteokbokki Stand");
     }
 

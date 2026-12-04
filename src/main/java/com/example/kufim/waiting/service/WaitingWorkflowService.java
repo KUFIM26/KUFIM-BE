@@ -84,9 +84,10 @@ public class WaitingWorkflowService {
     }
 
     @Transactional(readOnly = true)
-    public List<Map<String, Object>> mine(String rawToken) {
+    public List<Map<String, Object>> mine(long festivalId, String rawToken) {
         String token = ClientToken.require(rawToken);
-        return waitings.findByClientTokenAndStatusIn(token, List.of(WaitingStatus.WAITING, WaitingStatus.CALLED))
+        return waitings.findByClientTokenAndStatusInAndBoothFestivalId(token,
+                        List.of(WaitingStatus.WAITING, WaitingStatus.CALLED), festivalId)
                 .stream().map(this::ticket).toList();
     }
 

@@ -1,6 +1,8 @@
 package com.example.kufim.report.controller;
 
 import com.example.kufim.common.dto.ApiResponse;
+import com.example.kufim.festival.entity.Feature;
+import com.example.kufim.festival.service.FestivalAccess;
 import com.example.kufim.waiting.service.ClientToken;
 import com.example.kufim.report.dto.ReportCreateRequest;
 import com.example.kufim.report.service.ReportService;
@@ -24,27 +26,30 @@ import java.util.Map;
 @Tag(name = "긴급 신고")
 public class PublicReportApiController {
     private final ReportService service;
+    private final FestivalAccess festivalAccess;
     private final RequestRateLimiter limiter;
 
     @Value("${app.rate-limit.report-per-token-per-minute:3}") private int reportPerToken;
     @Value("${app.rate-limit.report-per-ip-per-minute:20}") private int reportPerIp;
 
-    @PostMapping("/reports")
-    @Operation(summary = "신고 등록")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> create(
+    @PostMapping("/festivals/{festivalId}/reports")
+    @Operation(summary = "신고 등록", description = "종료된 축제에는 접수할 수 없습니다(409 F003).")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> create(@PathVariable long festivalId,
             @RequestHeader(value = "X-Client-Token", required = false) String token,
             @Valid @RequestBody ReportCreateRequest request, HttpServletRequest http) {
+        var festival = festivalAccess.open(festivalId, Feature.REPORT);
         String validToken = ClientToken.require(token);
         limiter.check("report-token", validToken, reportPerToken, "C004");
         limiter.check("report-ip", http.getRemoteAddr(), reportPerIp, "C004");
-        return ResponseEntity.status(201).body(ApiResponse.ok(service.register(token, request)));
+        return ResponseEntity.status(201).body(ApiResponse.ok(service.register(festival, token, request)));
     }
 
-    @GetMapping("/reports/me")
+    @GetMapping("/festivals/{festivalId}/reports/me")
     @Operation(summary = "내 신고 목록")
-    public ApiResponse<Map<String, Object>> mine(
+    public ApiResponse<Map<String, Object>> mine(@PathVariable long festivalId,
             @RequestHeader(value = "X-Client-Token", required = false) String token) {
-        List<Map<String, Object>> content = service.mine(token);
+        festivalAccess.visitor(festivalId, Feature.REPORT);
+        List<Map<String, Object>> content = service.mine(festivalId, token);
         return ApiResponse.ok(Map.of("content", content));
     }
 
