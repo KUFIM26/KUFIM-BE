@@ -49,7 +49,9 @@ public class WaitingWebSocketConfig implements WebSocketMessageBrokerConfigurer 
                 if (stomp.getCommand() != StompCommand.SUBSCRIBE) return message;
                 String destination = stomp.getDestination();
                 if (destination == null) throw new AccessDeniedException("구독 경로가 필요합니다.");
-                if (destination.equals("/topic/notice") || destination.equals("/topic/congestion")
+                // 공지와 혼잡도는 축제 단위로 보냅니다(V11). 경로를 좁히지 않으면 다른 학교
+                // 축제를 보는 사람에게도 전달되므로, 보내는 쪽과 받는 쪽 경로가 같아야 합니다.
+                if (destination.matches("/topic/festivals/[0-9]+/(notice|congestion)")
                         || destination.matches("/topic/booth/[0-9]+/waiting")) return message;
                 if (destination.matches("/topic/waiting/[0-9a-f-]{36}")) {
                     String id = destination.substring("/topic/waiting/".length());
